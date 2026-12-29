@@ -17,6 +17,7 @@ import android.view.Gravity
 import android.view.Surface
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -27,14 +28,19 @@ import androidx.core.content.ContextCompat
 class MainActivity : ComponentActivity() {
     private data class VideoPreset(val width: Int, val height: Int, val fps: Int, val jpegQuality: Int, val label: String)
     private val videoPresets = listOf(
-        VideoPreset(640, 360, 20, 68, "360p · 20 FPS · Mượt nhất"),
-        VideoPreset(854, 480, 15, 68, "480p · 15 FPS"),
-        VideoPreset(960, 540, 15, 70, "540p · 15 FPS"),
-        VideoPreset(1280, 720, 15, 74, "720p · 15 FPS")
+        VideoPreset(854, 480, 24, 76, "480p · 24 FPS · Cân bằng"),
+        VideoPreset(640, 360, 24, 72, "360p · 24 FPS · Mượt"),
+        VideoPreset(960, 540, 24, 80, "540p · 24 FPS"),
+        VideoPreset(1280, 720, 24, 82, "720p · 24 FPS · Nét"),
+        VideoPreset(1280, 720, 30, 82, "720p · 30 FPS · Mượt"),
+        VideoPreset(1920, 1080, 20, 84, "1080p · 20 FPS · Chất lượng")
     )
     private lateinit var previewView: PreviewView
     private lateinit var statusView: TextView
     private lateinit var addressView: TextView
+    private lateinit var pairingCodeView: TextView
+    private lateinit var performanceView: TextView
+    private lateinit var adaptiveButton: Button
     private lateinit var micButton: Button
     private lateinit var lensButton: Button
     private lateinit var qualityButton: Button
@@ -45,7 +51,17 @@ class MainActivity : ComponentActivity() {
     private var useFrontCamera = false
     private var micEnabled = false
     private var currentPresetIndex = 0
+    private var adaptiveQualityEnabled = true
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val statsRunnable = object : Runnable {
+        override fun run() {
+            streamingService?.let { service ->
+                performanceView.text = service.performanceSummary()
+                updatePairingDisplay(service)
+            }
+            uiHandler.postDelayed(this, 1000L)
+        }
+    }
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
@@ -82,11 +98,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun buildUi() {
+        val scroll = ScrollView(this).apply {
+            fillViewport = true
+            setBackgroundColor(0xFF10151D.toInt())
+            isVerticalScrollBarEnabled = false
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(12))
+            setPadding(dp(16), dp(14), dp(16), dp(18))
             setBackgroundColor(0xFF10151D.toInt())
         }
+        scroll.addView(root, android.view.ViewGroup.LayoutParams(-1, -2))
         val heading = TextView(this).apply {
             text = "WiCam"
             textSize = 25f
@@ -106,7 +128,7 @@ class MainActivity : ComponentActivity() {
             scaleType = PreviewView.ScaleType.FILL_CENTER
             setBackgroundColor(0xFF05070A.toInt())
         }
-        root.addView(previewView, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+        root.addView(previewView, LinearLayout.LayoutParams(-1, dp(230)).apply {
             topMargin = dp(8); bottomMargin = dp(12)
         })
 
@@ -117,17 +139,52 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(statusView, LinearLayout.LayoutParams(-1, dp(28)))
 
-        addressView = TextView(this).apply {
-            text = "Địa chỉ Wi-Fi đang được tạo..."
-            textSize = 12f
-            setTextColor(0xFFE1E8EF.toInt())
-            setTextIsSelectable(true)
-            setPadding(dp(10), dp(9), dp(10), dp(9))
-            setBackgroundColor(0xFF202A37.toInt())
+        val pairingCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setBackgroundColor(0xFF1B2939.toInt())
         }
-        root.addView(addressView, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = dp(4); bottomMargin = dp(10)
-        })
+        TextView(this).apply {
+            text = "GHÉP ĐÔI AN TOÀN · NHẬP PIN NÀY TRÊN WINDOWS"
+            textSize = 10f
+            setTextColor(0xFF9FB1C5.toInt())
+        }.also { pairingCard.addView(it) }
+        pairingCodeView = TextView(this).apply {
+            text = "------"
+            textSize = 30f
+            letterSpacing = 0.24f
+            gravity = Gravity.CENTER
+            setTextColor(0xFF79E0C0.toInt())
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        pairingCard.addView(pairingCodeView, LinearLayout.LayoutParams(-1, dp(48)))
+        TextView(this).apply {
+            text = "Chọn điện thoại trên WiCam PC, nhập 6 số này rồi nhấn Ghép đôi. PIN chỉ dùng một lần."
+            textSize = 10f
+            setTextColor(0xFF9FB1C5.toInt())
+            gravity = Gravity.CENTER
+        }.also { pairingCard.addView(it, LinearLayout.LayoutParams(-1, dp(34))) }
+        addressView = TextView(this).apply {
+            text = "Đang tìm địa chỉ Wi-Fi..."
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(0xFFBAC7D5.toInt())
+        }
+        pairingCard.addView(addressView, LinearLayout.LayoutParams(-1, dp(20)))
+        val pairingActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val copyPinButton = makeButton("Sao chép PIN", 0xFF34445A.toInt()) { copyPairingCode() }
+        pairingButton = makeButton("Tạo PIN mới", 0xFF34445A.toInt()) {
+            val code = streamingService?.renewPairingCode()
+            if (code != null) {
+                updateUiFromService()
+                Toast.makeText(this, "Đã tạo PIN mới.", Toast.LENGTH_SHORT).show()
+            } else Toast.makeText(this, "Dịch vụ chưa sẵn sàng.", Toast.LENGTH_SHORT).show()
+        }
+        pairingActions.addView(copyPinButton, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        pairingActions.addView(pairingButton, LinearLayout.LayoutParams(0, dp(38), 1f).apply { leftMargin = dp(4) })
+        pairingCard.addView(pairingActions)
+        root.addView(pairingCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(8) })
 
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         streamButton = makeButton("Dừng phát", 0xFF8B3E48.toInt()) { toggleStreaming() }
@@ -150,16 +207,22 @@ class MainActivity : ComponentActivity() {
             qualityButton.text = "Chất lượng: ${videoPresets[currentPresetIndex].label}"
             statusView.text = "Đã đổi chất lượng phát từ điện thoại."
         }
-        root.addView(qualityButton, LinearLayout.LayoutParams(-1, dp(42)).apply { topMargin = dp(7) })
-        pairingButton = makeButton("Tạo mã ghép đôi mới", 0xFF34445A.toInt()) {
-            val code = streamingService?.renewPairingCode()
-            if (code != null) {
-                updateUiFromService()
-                Toast.makeText(this, "Mã ghép đôi mới: $code", Toast.LENGTH_LONG).show()
-            } else Toast.makeText(this, "Dịch vụ chưa sẵn sàng.", Toast.LENGTH_SHORT).show()
+        root.addView(qualityButton, LinearLayout.LayoutParams(-1, dp(42)).apply { topMargin = dp(5) })
+        adaptiveButton = makeButton("Tự tối ưu chất lượng: BẬT", 0xFF277C68.toInt()) {
+            adaptiveQualityEnabled = !adaptiveQualityEnabled
+            streamingService?.setAdaptiveQualityEnabled(adaptiveQualityEnabled)
+            adaptiveButton.text = if (adaptiveQualityEnabled) "Tự tối ưu chất lượng: BẬT" else "Tự tối ưu chất lượng: TẮT"
+            statusView.text = if (adaptiveQualityEnabled) "WiCam sẽ tự giảm/tăng JPEG khi máy quá tải." else "Đang giữ chất lượng JPEG đã chọn."
         }
-        root.addView(pairingButton, LinearLayout.LayoutParams(-1, dp(42)).apply { topMargin = dp(7) })
-        setContentView(root)
+        root.addView(adaptiveButton, LinearLayout.LayoutParams(-1, dp(38)).apply { topMargin = dp(5) })
+        performanceView = TextView(this).apply {
+            text = "Nguồn -- FPS · encode -- ms · JPEG --%"
+            textSize = 10f
+            setTextColor(0xFF9FB1C5.toInt())
+            gravity = Gravity.CENTER
+        }
+        root.addView(performanceView, LinearLayout.LayoutParams(-1, dp(22)))
+        setContentView(scroll)
     }
 
     private fun makeButton(label: String, color: Int, action: () -> Unit): Button = Button(this).apply {
@@ -324,6 +387,27 @@ class MainActivity : ComponentActivity() {
         } else Toast.makeText(this, "Không bật được microphone. Kiểm tra quyền và thiết bị.", Toast.LENGTH_LONG).show()
     }
 
+    private fun copyPairingCode() {
+        val code = streamingService?.currentPairingCode.orEmpty()
+        if (code.length != 6) {
+            Toast.makeText(this, "PIN chưa sẵn sàng.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("WiCam pairing PIN", code))
+        Toast.makeText(this, "Đã sao chép PIN ghép đôi.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updatePairingDisplay(service: StreamingService) {
+        val remaining = service.pairingCodeRemainingSeconds
+        pairingCodeView.text = service.currentPairingCode.chunked(3).joinToString(" ")
+        addressView.text = buildString {
+            append(if (service.localAddress.isNotBlank()) "IP: ${service.localAddress}" else "Đang tìm địa chỉ Wi-Fi...")
+            append(" · PIN hết hạn sau ${remaining / 60}:${String.format(java.util.Locale.US, "%02d", remaining % 60)}")
+            if (service.pairingJustSucceeded) append(" · ĐÃ GHÉP ĐÔI THÀNH CÔNG")
+        }
+    }
+
     private fun copyUrl() {
         val url = streamingService?.obsBrowserUrl.orEmpty()
         if (url.startsWith("http://")) {
@@ -336,8 +420,10 @@ class MainActivity : ComponentActivity() {
     private fun updateUiFromService() {
         val service = streamingService ?: return
         val url = service.videoUrl
-        addressView.text = "Mã ghép đôi: ${service.currentPairingCode} (dùng một lần, hết hạn sau 10 phút)\n" +
-            if (url.isNotBlank()) "OBS Browser Source: ${service.obsBrowserUrl}\nÂm thanh: ${service.audioUrl}" else "Đang chờ địa chỉ Wi-Fi..."
+        updatePairingDisplay(service)
+        performanceView.text = service.performanceSummary()
+        adaptiveButton.text = if (adaptiveQualityEnabled) "Tự tối ưu chất lượng: BẬT" else "Tự tối ưu chất lượng: TẮT"
+        service.setAdaptiveQualityEnabled(adaptiveQualityEnabled)
         micEnabled = service.isMicEnabled
         micButton.text = if (micEnabled) "Tắt microphone" else "Bật microphone"
         qualityButton.text = "Chất lượng: ${videoPresets[currentPresetIndex].label}"
@@ -359,6 +445,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        uiHandler.removeCallbacks(statsRunnable)
+        uiHandler.post(statsRunnable)
         if (::previewView.isInitialized) {
             streamingService?.let { service ->
                 service.setTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
@@ -368,6 +456,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        uiHandler.removeCallbacks(statsRunnable)
         streamingService?.setPreviewSurfaceProvider(null)
         if (isBound) {
             unbindService(connection)

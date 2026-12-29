@@ -65,9 +65,9 @@ class StreamingService : LifecycleService() {
         private const val DISCOVERY_PORT = 8766
         private const val NOTIFICATION_ID = 8765
         private const val CHANNEL_ID = "wicam_stream"
-        private const val AUDIO_RATE = 16000
-        private const val AUDIO_FRAME_BYTES = 640 // 20 ms, mono PCM16 at 16 kHz
-        private const val AUDIO_HISTORY_LIMIT = 75 // 1.5 s max; discard stale audio to keep latency bounded
+        private val AUDIO_RATE_CANDIDATES = intArrayOf(48000, 44100, 32000, 16000)
+        private const val AUDIO_FRAME_DURATION_MS = 20
+        private const val AUDIO_HISTORY_LIMIT = 12 // 240 ms max; discard stale audio to keep latency bounded
         private const val PAIRING_CODE_TTL_MS = 10 * 60 * 1000L
     }
 
@@ -90,6 +90,7 @@ class StreamingService : LifecycleService() {
     @Volatile private var pairingCodeUsed = false
     @Volatile private var pairingAttempts = 0
     @Volatile private var pairingLockedUntil = 0L
+    @Volatile private var pairingSucceededAt = 0L
 
     @Volatile private var streaming = false
     @Volatile private var micEnabled = false
@@ -98,6 +99,7 @@ class StreamingService : LifecycleService() {
     @Volatile private var discoverySocket: DatagramSocket? = null
     @Volatile private var audioRecord: AudioRecord? = null
     @Volatile private var audioThread: Thread? = null
+    @Volatile private var activeAudioRate = 48000
     private var cameraProvider: ProcessCameraProvider? = null
     private var previewUseCase: Preview? = null
     private var imageAnalysis: ImageAnalysis? = null
@@ -110,8 +112,18 @@ class StreamingService : LifecycleService() {
     private var useFrontCamera = false
     @Volatile private var targetWidth = 640
     @Volatile private var targetHeight = 360
-    @Volatile private var targetFps = 20
-    @Volatile private var jpegQuality = 68
+    @Volatile private var targetFps = 24
+    @Volatile private var effectiveFps = 24
+    @Volatile private var jpegQuality = 76
+    @Volatile private var preferredJpegQuality = 76
+    @Volatile private var adaptiveQualityEnabled = true
+    @Volatile private var encodeAverageMs = 0.0
+    @Volatile private var encodedFps = 0.0
+    @Volatile private var cameraInputFps = 0.0
+    private var lastCameraFrameAtMs = 0L
+    private var encodeWindowStartMs = 0L
+    private var encodeWindowFrames = 0
+    private var lastAdaptiveAdjustMs = 0L
     @Volatile private var targetRotation = Surface.ROTATION_0
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -126,6 +138,14 @@ class StreamingService : LifecycleService() {
     val isMicEnabled: Boolean get() = micEnabled
     val isStreaming: Boolean get() = streaming
     val currentPairingCode: String get() = pairingCode
+    val localAddress: String get() = currentIp.orEmpty()
+    val pairingJustSucceeded: Boolean get() = System.currentTimeMillis() - pairingSucceededAt in 0..45_000L
+    val pairingCodeRemainingSeconds: Long
+        get() = ((pairingCodeExpiresAt - System.currentTimeMillis()).coerceAtLeast(0L) / 1000L)
+    fun performanceSummary(): String = String.format(
+        Locale.US, "Camera %.1f FPS · phát %.1f FPS · encode %.1f ms · JPEG %d%%",
+        cameraInputFps, encodedFps, encodeAverageMs, jpegQuality
+    )
 
     private fun newPairingCode(): String = String.format(Locale.US, "%06d", secureRandom.nextInt(1_000_000))
 
@@ -136,6 +156,7 @@ class StreamingService : LifecycleService() {
         pairingCodeUsed = false
         pairingAttempts = 0
         pairingLockedUntil = 0L
+        pairingSucceededAt = 0L
         return pairingCode
     }
 
@@ -156,7 +177,33 @@ class StreamingService : LifecycleService() {
             return false
         }
         pairingCodeUsed = true
+        pairingSucceededAt = now
+        // Rotate to a fresh one-time PIN immediately after a successful exchange.
+        // The paired desktop keeps its opaque access token; the next device gets a new PIN.
+        pairingCode = newPairingCode()
+        pairingCodeExpiresAt = now + PAIRING_CODE_TTL_MS
+        pairingCodeUsed = false
+        pairingAttempts = 0
+        pairingLockedUntil = 0L
         return true
+    }
+
+    /** Validate and consume the one-time PIN atomically, then return the session URLs. */
+    @Synchronized
+    private fun exchangePairingCode(candidate: String): String? {
+        if (!candidate.matches(Regex("[0-9]{6}"))) return null
+        val ip = findLocalIpv4() ?: currentIp ?: return null
+        currentIp = ip
+        if (!consumePairingCode(candidate)) return null
+        return JSONObject()
+            .put("app", "WiCam")
+            .put("paired", true)
+            .put("device", Build.MODEL)
+            .put("video_url", "http://$ip:$SERVER_PORT/video?token=$accessToken")
+            .put("audio_url", "http://$ip:$SERVER_PORT/audio?token=$accessToken")
+            .put("browser_url", "http://$ip:$SERVER_PORT/?token=$accessToken")
+            .put("audio_sample_rate", activeAudioRate)
+            .toString()
     }
 
     override fun onBind(intent: Intent): IBinder {
@@ -219,10 +266,24 @@ class StreamingService : LifecycleService() {
         targetWidth = width
         targetHeight = height
         targetFps = fps
-        jpegQuality = quality.coerceIn(45, 90)
+        effectiveFps = fps
+        preferredJpegQuality = quality.coerceIn(55, 90)
+        jpegQuality = preferredJpegQuality
+        encodeAverageMs = 0.0
+        encodedFps = 0.0
         lastEncodedAt = 0L
         if (streaming) bindCamera()
     }
+
+    fun setAdaptiveQualityEnabled(enabled: Boolean) {
+        adaptiveQualityEnabled = enabled
+        if (!enabled) {
+            jpegQuality = preferredJpegQuality
+            effectiveFps = targetFps
+        }
+    }
+
+    fun isAdaptiveQualityEnabled(): Boolean = adaptiveQualityEnabled
 
     fun stopStreamingNow() {
         stopMicrophone()
@@ -314,15 +375,8 @@ class StreamingService : LifecycleService() {
                 audioProvider = { afterSequence -> nextAudioPacket(afterSequence) },
                 audioSequenceProvider = { audioNumber.get() },
                 audioActiveProvider = { micEnabled },
-                pairingProvider = { code -> consumePairingCode(code) },
-                pairingResultProvider = {
-                    val ip = findLocalIpv4()?.also { currentIp = it } ?: currentIp
-                    if (ip == null) null else JSONObject()
-                        .put("app", "WiCam")
-                        .put("video_url", "http://$ip:$SERVER_PORT/video?token=$accessToken")
-                        .put("audio_url", "http://$ip:$SERVER_PORT/audio?token=$accessToken")
-                        .toString()
-                }
+                audioRateProvider = { activeAudioRate },
+                pairingExchangeProvider = { code -> exchangePairingCode(code) }
             )
             server.start()
             mjpegServer = server
@@ -372,7 +426,14 @@ class StreamingService : LifecycleService() {
             analysis.setAnalyzer(cameraExecutor) { image ->
                 try {
                     val now = android.os.SystemClock.elapsedRealtime()
-                    val frameIntervalMs = 1000L / targetFps.coerceIn(5, 30)
+                    if (lastCameraFrameAtMs > 0L) {
+                        val delta = (now - lastCameraFrameAtMs).coerceAtLeast(1L)
+                        val instantFps = 1000.0 / delta.toDouble()
+                        cameraInputFps = if (cameraInputFps <= 0.0) instantFps
+                        else cameraInputFps * 0.85 + instantFps * 0.15
+                    }
+                    lastCameraFrameAtMs = now
+                    val frameIntervalMs = 1000L / effectiveFps.coerceIn(5, 30)
                     // Avoid JPEG work while no OBS/browser/desktop client is receiving video.
                     if (mjpegServer?.hasVideoClients == true && now - lastEncodedAt >= frameIntervalMs) {
                         lastEncodedAt = now
@@ -419,6 +480,7 @@ class StreamingService : LifecycleService() {
     }
 
     private fun encodeAndPublish(image: ImageProxy) {
+        val encodeStartedAt = android.os.SystemClock.elapsedRealtime()
         val width = image.width
         val height = image.height
         val planes = image.planes
@@ -481,6 +543,37 @@ class StreamingService : LifecycleService() {
             // CameraX rotates ImageProxy output before analysis, avoiding the old
             // JPEG -> Bitmap -> rotate -> JPEG round-trip on every frame.
             latestFrame.set(FramePacket(frameNumber.incrementAndGet(), jpeg))
+            recordEncodeMetrics(android.os.SystemClock.elapsedRealtime() - encodeStartedAt)
+        }
+    }
+
+    @Synchronized
+    private fun recordEncodeMetrics(durationMs: Long) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        encodeAverageMs = if (encodeAverageMs <= 0.0) durationMs.toDouble()
+        else encodeAverageMs * 0.82 + durationMs * 0.18
+        if (encodeWindowStartMs == 0L) encodeWindowStartMs = now
+        encodeWindowFrames++
+        val elapsed = now - encodeWindowStartMs
+        if (elapsed >= 1000L) {
+            encodedFps = encodeWindowFrames * 1000.0 / elapsed.toDouble()
+            encodeWindowFrames = 0
+            encodeWindowStartMs = now
+        }
+        if (adaptiveQualityEnabled && now - lastAdaptiveAdjustMs >= 2000L) {
+            val frameBudgetMs = 1000.0 / targetFps.coerceIn(5, 30)
+            when {
+                encodeAverageMs > frameBudgetMs * 0.82 ||
+                    (encodedFps > 0.0 && encodedFps < effectiveFps * 0.78 && cameraInputFps >= effectiveFps * 0.85) -> {
+                    effectiveFps = (effectiveFps - 2).coerceAtLeast(max(8, targetFps - 10))
+                    if (jpegQuality > 55) jpegQuality = (jpegQuality - 3).coerceAtLeast(55)
+                }
+                encodeAverageMs < frameBudgetMs * 0.42 -> {
+                    if (effectiveFps < targetFps) effectiveFps = (effectiveFps + 1).coerceAtMost(targetFps)
+                    else if (jpegQuality < preferredJpegQuality) jpegQuality = (jpegQuality + 1).coerceAtMost(preferredJpegQuality)
+                }
+            }
+            lastAdaptiveAdjustMs = now
         }
     }
 
@@ -489,8 +582,7 @@ class StreamingService : LifecycleService() {
 
     @Synchronized
     private fun startMicrophone(): Boolean {
-        // Keep the permission check in this method (rather than only in a helper)
-        // so Android Lint can prove that RECORD_AUDIO is granted at the call site.
+        // Keep an explicit permission check at the AudioRecord call site for Android Lint.
         if (!streaming) return false
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
@@ -503,44 +595,58 @@ class StreamingService : LifecycleService() {
         var recorder: AudioRecord? = null
         try {
             updateForegroundType(true)
-            val minBuffer = AudioRecord.getMinBufferSize(
-                AUDIO_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            )
-            if (minBuffer <= 0) throw IllegalStateException("Thiết bị không hỗ trợ ghi âm 16 kHz")
-
-            // Permissions can be revoked while the service is running. Recheck
-            // immediately before constructing AudioRecord and handle the race below.
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                throw SecurityException("RECORD_AUDIO permission is not granted")
+            var selectedRate = 0
+            var selectedFrameBytes = 0
+            for (rate in AUDIO_RATE_CANDIDATES) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED
+                ) throw SecurityException("RECORD_AUDIO permission is not granted")
+                val minBuffer = AudioRecord.getMinBufferSize(
+                    rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuffer <= 0) continue
+                val frameBytes = rate / (1000 / AUDIO_FRAME_DURATION_MS) * 2
+                val candidate = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        rate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        max(minBuffer, frameBytes * 4)
+                    )
+                } catch (security: SecurityException) {
+                    throw security
+                } catch (error: Exception) {
+                    Log.w(TAG, "Không tạo được AudioRecord ở $rate Hz", error)
+                    null
+                }
+                if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    try {
+                        candidate.startRecording()
+                        if (candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                            recorder = candidate
+                            selectedRate = rate
+                            selectedFrameBytes = frameBytes
+                            break
+                        }
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Không bắt đầu ghi âm được ở $rate Hz", error)
+                    }
+                }
+                try { candidate?.release() } catch (_: Exception) {}
             }
 
-            recorder = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                AUDIO_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                max(minBuffer, AUDIO_FRAME_BYTES * 4)
-            )
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                throw IllegalStateException("Không khởi tạo được microphone")
-            }
-            val activeRecorder = recorder ?: throw IllegalStateException("Không tạo được AudioRecord")
-            activeRecorder.startRecording()
+            val activeRecorder = recorder ?: throw IllegalStateException("Thiết bị không khởi tạo được microphone ở 48/44.1/32/16 kHz")
+            activeAudioRate = selectedRate
             audioRecord = activeRecorder
             micEnabled = true
 
             val worker = Thread({
-                val buffer = ByteArray(AUDIO_FRAME_BYTES)
+                val buffer = ByteArray(selectedFrameBytes)
                 try {
                     while (micEnabled && !Thread.currentThread().isInterrupted) {
                         val count = activeRecorder.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
                         if (count > 0) {
-                            // PCM16 samples are 2 bytes. Keep the queue bounded to avoid
-                            // unbounded latency if Wi-Fi or the desktop briefly falls behind.
                             val alignedCount = count - (count % 2)
                             if (alignedCount > 0) publishAudio(buffer.copyOf(alignedCount))
                         } else if (count < 0) {
@@ -552,8 +658,6 @@ class StreamingService : LifecycleService() {
                         Log.e(TAG, "Microphone worker stopped unexpectedly", error)
                     }
                 } finally {
-                    // A failed recorder must not leave the UI/HTTP endpoint claiming
-                    // that audio is still available. Ignore callbacks from an old session.
                     mainHandler.post {
                         if (audioRecord === activeRecorder) {
                             stopMicrophone()
@@ -727,8 +831,8 @@ private class MjpegServer(
     private val audioProvider: (Long) -> AudioPacket?,
     private val audioSequenceProvider: () -> Long,
     private val audioActiveProvider: () -> Boolean,
-    private val pairingProvider: (String) -> Boolean,
-    private val pairingResultProvider: () -> String?
+    private val audioRateProvider: () -> Int,
+    private val pairingExchangeProvider: (String) -> String?
 ) {
     @Volatile private var running = false
     @Volatile private var serverSocket: java.net.ServerSocket? = null
@@ -803,14 +907,30 @@ private class MjpegServer(
                 val query = target.substringAfter('?', "")
                 val suppliedToken = query.split('&').firstOrNull { it.startsWith("token=") }?.substringAfter('=') ?: ""
 
+                // A non-secret health endpoint lets the desktop distinguish network/firewall
+                // problems from an invalid PIN without exposing the session access token.
+                if (method == "GET" && path == "/health") {
+                    val body = JSONObject()
+                        .put("app", "WiCam")
+                        .put("ready", running)
+                        .put("streaming", true)
+                        .toString()
+                        .toByteArray(Charsets.UTF_8)
+                    val out = socket.getOutputStream()
+                    out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n" +
+                        "Content-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                    out.write(body)
+                    out.flush()
+                    return
+                }
+
                 if (path == "/pair") {
                     val code = query.split('&').firstOrNull { it.startsWith("code=") }?.substringAfter('=') ?: ""
                     val out = socket.getOutputStream()
-                    // Resolve the LAN address before consuming the one-time code.
-                    // A transient network-interface lookup failure must not burn a valid PIN.
-                    val pairingDetails = if (method == "GET" && code.length == 6) pairingResultProvider() else null
-                    val paired = pairingDetails != null && pairingProvider(code)
-                    val payload = if (paired) pairingDetails else null
+                    // One atomic operation resolves the LAN address, validates/consumes the
+                    // one-time PIN, and creates the session response. This prevents the old
+                    // two-callback race where URL creation and PIN consumption could diverge.
+                    val payload = if (method == "GET" && code.length == 6) pairingExchangeProvider(code) else null
                     if (payload != null) {
                         val body = payload.toByteArray(Charsets.UTF_8)
                         out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
@@ -858,7 +978,7 @@ private class MjpegServer(
                         "Cache-Control: no-store, no-cache\r\n" +
                         "Connection: close\r\n" +
                         "Content-Type: application/octet-stream\r\n" +
-                        "X-WiCam-Audio-Format: pcm_s16le; rate=16000; channels=1\r\n" +
+                        "X-WiCam-Audio-Format: pcm_s16le; rate=${audioRateProvider()}; channels=1\r\n" +
                         "Transfer-Encoding: chunked\r\n\r\n").toByteArray(Charsets.US_ASCII))
                     out.flush()
                     var lastSequence = audioSequenceProvider()

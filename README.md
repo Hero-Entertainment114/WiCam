@@ -11,13 +11,25 @@ Project giữ nguyên `versionName = 1.2.1` trong đợt sửa hiệu năng này
 ### Video mượt và ít trễ hơn
 
 - Android dùng `ResolutionSelector` để yêu cầu đúng hoặc gần nhất với preset 16:9, ưu tiên độ phân giải thấp hơn thay vì vô tình nhận một độ phân giải cao gây quá tải.
-- Preset mặc định mới: **360p / 20 FPS**. Các preset khác: 480p / 15 FPS, 540p / 15 FPS và 720p / 15 FPS.
+- Preset mặc định: **480p / 24 FPS**. Có 360p24, 540p24, 720p24 và 1080p15 để chọn theo thiết bị.
+- Chế độ Adaptive Quality theo dõi thời gian JPEG encode; khi máy quá tải, WiCam giảm dần FPS hiệu dụng và JPEG quality, rồi tăng lại từng bước khi tải ổn định.
+- Điện thoại hiển thị FPS nguồn, thời gian encode và JPEG quality để người dùng nhận biết khi máy đang quá tải.
 - Chỉ JPEG-encode khi có ít nhất một HTTP video client thực sự nhận stream. Mở app nhưng chưa có PC/OBS nhận hình sẽ không tiêu hao CPU để mã hóa frame vô ích.
 - Dùng lại scratch buffers NV21 và `ByteArrayOutputStream` trên camera executor để giảm cấp phát bộ nhớ lặp lại từng frame.
 - Giữ `STRATEGY_KEEP_ONLY_LATEST`; không tích lũy hàng dài các frame cũ.
 - Windows đọc từng multipart JPEG trực tiếp thay vì `cv2.VideoCapture`, tránh hàng đợi FFmpeg ẩn. Chỉ giải mã những frame cần cho preview Tk, OBS nhận trực tiếp nguồn MJPEG ở tốc độ nguồn.
-- Windows preview bị giới hạn tối đa 15 FPS để dành CPU cho các tác vụ khác.
+- Windows preview mặc định 854×480 / 15 FPS để giảm tải cho CPU tích hợp; có thể tăng tới 30 FPS. OBS Browser Source vẫn nhận luồng gốc trực tiếp, không bị giới hạn theo preview.
 - OBS Browser Source tự yêu cầu lại stream sau khi kết nối MJPEG bị đóng, hỗ trợ phục hồi khi Wi-Fi chập chờn.
+
+
+### Ghép đôi, giao diện và đo hiệu năng (đợt nâng cấp tiếp theo)
+
+- Chuyển việc tạo phiên ghép đôi sang một callback nguyên tử: xác định địa chỉ LAN, xác thực PIN một lần, xoay PIN và trả về ba URL trong cùng một thao tác. Loại bỏ hai callback riêng rẽ để tránh lệch trạng thái.
+- Windows kiểm tra `/health` trước để phân biệt lỗi mạng/firewall với lỗi PIN; Android trả health JSON không chứa token.
+- Windows xác thực cờ `paired=true`, kiểm tra host/cổng/endpoint và yêu cầu cả ba URL dùng cùng một access token.
+- Android hiển thị hướng dẫn rõ ngay dưới PIN; màn hình được đặt trong ScrollView và khung preview có chiều cao cố định để dùng được trên điện thoại màn hình thấp.
+- Bổ sung camera-input FPS bên cạnh FPS đã encode. Adaptive Quality giảm FPS/ JPEG khi thời gian encode vượt ngân sách hoặc FPS đầu ra thấp bất thường dù camera đầu vào vẫn đủ khung hình.
+- Bổ sung preset 720p30 và nâng chất lượng JPEG của các preset 540p/720p/1080p; giữ mặc định cân bằng 480p24.
 
 ### Giữ kết nối khi đưa Android về màn hình chính
 
@@ -33,6 +45,8 @@ Project giữ nguyên `versionName = 1.2.1` trong đợt sửa hiệu năng này
 - Không dùng `pyvirtualcam` để ghi thẳng vào OBS Virtual Camera. OBS Virtual Camera là đầu ra do OBS quản lý; không nên mở nó đồng thời theo hai hướng.
 - Windows receiver sao chép URL trang Browser Source. Thêm URL đó vào OBS bằng **Sources → + → Browser**, sau đó nhấn **Start Virtual Camera**.
 - Các ứng dụng Windows có bộ chọn webcam có thể chọn `OBS Virtual Camera`. Độ tương thích của Zalo/Messenger tùy phiên bản app; TikTok LIVE Manager hỗ trợ OBS Virtual Camera. Xem `OBS-SETUP.md`.
+- Microphone điện thoại dùng PCM16 mono với sample rate tự chọn theo thiết bị: ưu tiên 48 kHz, dự phòng 44.1/32/16 kHz. Windows đọc sample rate từ HTTP header thay vì giả định 16 kHz.
+- Audio history được giới hạn khoảng 240 ms để không tích lũy âm thanh cũ khi PC chậm.
 - Microphone điện thoại vẫn dùng đường riêng qua VB-CABLE: WiCam Windows phát ra `CABLE Input`, ứng dụng họp/chat chọn `CABLE Output` làm microphone.
 
 ### Giữ nguyên các lỗi cũ đã sửa
@@ -43,7 +57,9 @@ Project giữ nguyên `versionName = 1.2.1` trong đợt sửa hiệu năng này
 - `StreamingService.startMicrophone()` kiểm tra trực tiếp `RECORD_AUDIO` trước khi tạo `AudioRecord`, đồng thời xử lý `SecurityException` và giải phóng recorder.
 - Windows audio tự reconnect nếu microphone bị tắt/bật hoặc mạng mất.
 - MJPEG parser giới hạn dung lượng frame, kiểm tra `Content-Length`, xử lý stream bị cắt; worker video dùng cancellation token riêng cho từng phiên.
-- Pairing PIN một lần, hết hạn và có giới hạn thử lại; URL chứa token không nên chia sẻ công khai.
+- Pairing PIN một lần, hết hạn và có giới hạn thử lại; sau khi ghép đôi thành công, điện thoại tự xoay PIN mới cho phiên tiếp theo. Windows xác thực PIN trong worker thread, kiểm tra các endpoint trả về phải cùng host/cổng với điện thoại đã tìm thấy, và báo rõ thành công/thất bại.
+- URL OBS Browser Source được trả về trực tiếp trong kết quả pair; Windows không còn tự suy đoán endpoint từ URL video.
+- Windows hiển thị FPS/bitrate nhận thực tế và dùng preview queue một frame để bỏ frame cũ thay vì làm chậm luồng mới.
 
 ## Build
 
@@ -58,4 +74,4 @@ python -m compileall -q windows
 python -m pytest -q windows/tests
 ```
 
-Kết quả: **24 tests passed**. Đã kiểm tra cú pháp YAML workflow, parse Android XML và các regression sentinel cho lỗi đã sửa trước đây. Không có Android SDK/Gradle hoặc thiết bị Android/OBS trong môi trường này, nên chưa thể xác nhận Kotlin compile, Android Lint, phát camera khi khóa màn hình, hay OBS Virtual Camera end-to-end. Chỉ coi bản này là source candidate cho tới khi GitHub CI và thử nghiệm thiết bị thật đều đạt.
+Kết quả: **51 tests passed**. Đã kiểm tra cú pháp YAML workflow, parse Android XML và các regression sentinel cho lỗi đã sửa trước đây. Không có Android SDK/Gradle hoặc thiết bị Android/OBS trong môi trường này, nên chưa thể xác nhận Kotlin compile, Android Lint, phát camera khi khóa màn hình, hay OBS Virtual Camera end-to-end. Chỉ coi bản này là source candidate cho tới khi GitHub CI và thử nghiệm thiết bị thật đều đạt.
