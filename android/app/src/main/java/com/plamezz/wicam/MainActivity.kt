@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildUi() {
         val scroll = ScrollView(this).apply {
-            fillViewport = true
+            isFillViewport = true
             setBackgroundColor(0xFF10151D.toInt())
             isVerticalScrollBarEnabled = false
         }
