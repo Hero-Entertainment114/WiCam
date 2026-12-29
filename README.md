@@ -1,0 +1,61 @@
+# WiCam 1.2.1 · Performance / Background / Multi-app output
+
+WiCam biến camera Android thành nguồn webcam qua Wi-Fi nội bộ. Đường xuất webcam khuyến nghị là:
+
+**WiCam Android → OBS Browser Source → OBS Virtual Camera → Discord / Zalo PC / TikTok LIVE Studio / Messenger web / Zoom / Meet / Teams**
+
+Project giữ nguyên `versionName = 1.2.1` trong đợt sửa hiệu năng này. Chưa tăng phiên bản vì vẫn cần GitHub Actions và thiết bị thật để xác nhận end-to-end.
+
+## Những điểm đã sửa trong source
+
+### Video mượt và ít trễ hơn
+
+- Android dùng `ResolutionSelector` để yêu cầu đúng hoặc gần nhất với preset 16:9, ưu tiên độ phân giải thấp hơn thay vì vô tình nhận một độ phân giải cao gây quá tải.
+- Preset mặc định mới: **360p / 20 FPS**. Các preset khác: 480p / 15 FPS, 540p / 15 FPS và 720p / 15 FPS.
+- Chỉ JPEG-encode khi có ít nhất một HTTP video client thực sự nhận stream. Mở app nhưng chưa có PC/OBS nhận hình sẽ không tiêu hao CPU để mã hóa frame vô ích.
+- Dùng lại scratch buffers NV21 và `ByteArrayOutputStream` trên camera executor để giảm cấp phát bộ nhớ lặp lại từng frame.
+- Giữ `STRATEGY_KEEP_ONLY_LATEST`; không tích lũy hàng dài các frame cũ.
+- Windows đọc từng multipart JPEG trực tiếp thay vì `cv2.VideoCapture`, tránh hàng đợi FFmpeg ẩn. Chỉ giải mã những frame cần cho preview Tk, OBS nhận trực tiếp nguồn MJPEG ở tốc độ nguồn.
+- Windows preview bị giới hạn tối đa 15 FPS để dành CPU cho các tác vụ khác.
+- OBS Browser Source tự yêu cầu lại stream sau khi kết nối MJPEG bị đóng, hỗ trợ phục hồi khi Wi-Fi chập chờn.
+
+### Giữ kết nối khi đưa Android về màn hình chính
+
+- Camera chạy trong `LifecycleService` dạng foreground service; Activity không dừng service khi `onStop`.
+- `onStop` chỉ tháo Surface preview. Không gọi `unbindAll()` hoặc bind lại toàn bộ camera mỗi lần về Home.
+- Khi Activity quay lại, Preview surface được gắn lại vào use-case đang có; chỉ bind lại nếu Preview trước đó chưa được đưa vào camera graph.
+- Giữ CPU WakeLock và Wi-Fi high-performance lock trong lúc phát; nhả cả hai khi dừng.
+- OBS Browser Source có cơ chế retry nếu TCP/MJPEG bị ngắt.
+- Android/OEM vẫn có thể kill tiến trình vì quản lý pin riêng. Nếu xảy ra, đặt WiCam thành Battery usage: Unrestricted/Don't optimize. Không force-stop ứng dụng. Trên Android 14+, camera foreground service phải được khởi chạy khi Activity đang hiển thị và đã cấp quyền Camera.
+
+### Đầu ra nhiều ứng dụng
+
+- Không dùng `pyvirtualcam` để ghi thẳng vào OBS Virtual Camera. OBS Virtual Camera là đầu ra do OBS quản lý; không nên mở nó đồng thời theo hai hướng.
+- Windows receiver sao chép URL trang Browser Source. Thêm URL đó vào OBS bằng **Sources → + → Browser**, sau đó nhấn **Start Virtual Camera**.
+- Các ứng dụng Windows có bộ chọn webcam có thể chọn `OBS Virtual Camera`. Độ tương thích của Zalo/Messenger tùy phiên bản app; TikTok LIVE Manager hỗ trợ OBS Virtual Camera. Xem `OBS-SETUP.md`.
+- Microphone điện thoại vẫn dùng đường riêng qua VB-CABLE: WiCam Windows phát ra `CABLE Input`, ứng dụng họp/chat chọn `CABLE Output` làm microphone.
+
+### Giữ nguyên các lỗi cũ đã sửa
+
+- Kotlin JVM target dùng `compilerOptions` (JVM 17), không quay lại `kotlinOptions`.
+- SDK workflow dùng `android-actions/setup-android@v4`; chỉ cài platform/build-tools cụ thể, không yêu cầu package `tools` đã lỗi.
+- Xin quyền Android qua `ActivityResultContracts.RequestMultiplePermissions`, không dùng callback override cũ.
+- `StreamingService.startMicrophone()` kiểm tra trực tiếp `RECORD_AUDIO` trước khi tạo `AudioRecord`, đồng thời xử lý `SecurityException` và giải phóng recorder.
+- Windows audio tự reconnect nếu microphone bị tắt/bật hoặc mạng mất.
+- MJPEG parser giới hạn dung lượng frame, kiểm tra `Content-Length`, xử lý stream bị cắt; worker video dùng cancellation token riêng cho từng phiên.
+- Pairing PIN một lần, hết hạn và có giới hạn thử lại; URL chứa token không nên chia sẻ công khai.
+
+## Build
+
+Yêu cầu Android: JDK 17, Android SDK Platform 36, Build Tools 36.0.0, Gradle 8.13. Mở thư mục `android` trong Android Studio hoặc push lên GitHub để chạy `.github/workflows/ci.yml`.
+
+Windows: vào `windows`, chạy `install.bat`, sau đó `run.bat`.
+
+## Kiểm thử đã thực hiện tại môi trường hiện tại
+
+```bash
+python -m compileall -q windows
+python -m pytest -q windows/tests
+```
+
+Kết quả: **24 tests passed**. Đã kiểm tra cú pháp YAML workflow, parse Android XML và các regression sentinel cho lỗi đã sửa trước đây. Không có Android SDK/Gradle hoặc thiết bị Android/OBS trong môi trường này, nên chưa thể xác nhận Kotlin compile, Android Lint, phát camera khi khóa màn hình, hay OBS Virtual Camera end-to-end. Chỉ coi bản này là source candidate cho tới khi GitHub CI và thử nghiệm thiết bị thật đều đạt.

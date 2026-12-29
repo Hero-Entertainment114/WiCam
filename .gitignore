@@ -1,0 +1,10 @@
+.gradle/
+.idea/
+local.properties
+**/build/
+**/.cxx/
+windows/.venv/
+**/__pycache__/
+.pytest_cache/
+*.py[cod]
+*.iml
