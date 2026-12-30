@@ -548,7 +548,7 @@ class WiCamClient:
             health_url = base_url.rstrip("/") + "/health"
             health_request = urllib.request.Request(
                 health_url,
-                headers={"User-Agent": "WiCam-Windows/1.4.0", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.5.0", "Cache-Control": "no-store"},
             )
             health: Optional[dict[str, Any]] = None
             health_last_error = "chưa có phản hồi"
@@ -579,7 +579,7 @@ class WiCamClient:
 
             request = urllib.request.Request(
                 pair_url,
-                headers={"User-Agent": "WiCam-Windows/1.4.0", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.5.0", "Cache-Control": "no-store"},
             )
             with DIRECT.open(request, timeout=6) as response:
                 payload = json.loads(response.read(8192).decode("utf-8"))
@@ -786,7 +786,7 @@ class WiCamClient:
         while not stop_event.is_set():
             response = None
             try:
-                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.4.0"})
+                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.5.0"})
                 response = DIRECT.open(request, timeout=3)
                 with self.audio_response_lock:
                     self.audio_response = response

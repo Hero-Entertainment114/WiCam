@@ -21,8 +21,8 @@ def test_stable_version_parser_rejects_prerelease_and_malformed_values() -> None
 
 def test_check_latest_detects_newer_release_and_preserves_release_notes() -> None:
     payload = {
-        "tag_name": "v1.4.1",
-        "html_url": "https://github.com/Hero-Entertainment114/WiCam/releases/tag/v1.4.1",
+        "tag_name": "v1.5.1",
+        "html_url": "https://github.com/Hero-Entertainment114/WiCam/releases/tag/v1.5.1",
         "body": "Bug fixes and improvements.",
     }
     response = io.BytesIO(json.dumps(payload).encode("utf-8"))
@@ -30,8 +30,8 @@ def test_check_latest_detects_newer_release_and_preserves_release_notes() -> Non
         info = check_latest()
 
     assert info.available is True
-    assert info.latest_version == "1.4.1"
-    assert info.release_url.endswith("/v1.4.1")
+    assert info.latest_version == "1.5.1"
+    assert info.release_url.endswith("/v1.5.1")
     assert info.notes == "Bug fixes and improvements."
 
 
@@ -45,7 +45,7 @@ def test_check_latest_does_not_offer_same_or_older_version() -> None:
 
 
 def test_check_latest_falls_back_to_official_release_page() -> None:
-    response = io.BytesIO(json.dumps({"tag_name": "v1.4.1"}).encode("utf-8"))
+    response = io.BytesIO(json.dumps({"tag_name": "v1.5.1"}).encode("utf-8"))
     with patch("update_checker.urllib.request.urlopen", return_value=response):
         info = check_latest()
     assert info.release_url == RELEASES_URL

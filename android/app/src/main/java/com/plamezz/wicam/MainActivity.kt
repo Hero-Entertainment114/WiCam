@@ -209,6 +209,9 @@ class MainActivity : ComponentActivity() {
         pairing.addView(tile("Sao chép URL cho OBS") { copyUrl() }, spaced(8))
         root.addView(pairing, spaced(12))
 
+        root.addView(tile("Nhận hình từ thiết bị khác") {
+            startActivity(Intent(this, ReceiverActivity::class.java))
+        }, spaced(12))
         root.addView(tile("Kiểm tra cập nhật · v${BuildConfig.VERSION_NAME}") { updater.check(manual = true) }, spaced(12))
         setContentView(scroll)
     }

@@ -13,8 +13,8 @@ android {
         applicationId = "com.plamezz.wicam"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.4.0"
+        versionCode = 7
+        versionName = "1.5.0"
         val repo = System.getenv("GITHUB_REPOSITORY") ?: "Hero-Entertainment114/WiCam"
         buildConfigField("String", "UPDATE_REPO", "\"$repo\"")
     }

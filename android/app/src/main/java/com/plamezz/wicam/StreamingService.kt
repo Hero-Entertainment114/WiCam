@@ -866,6 +866,14 @@ class StreamingService : LifecycleService() {
 data class FramePacket(val sequence: Long, val jpeg: ByteArray)
 data class AudioPacket(val sequence: Long, val pcm: ByteArray)
 
+private const val PAIR_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WiCam</title><body style="background:#0b0f14;color:#f2f5f8;font:18px sans-serif;text-align:center;padding:40px">
+<h1>WiCam</h1><p>Nhập PIN trên máy đang phát</p>
+<input id="p" inputmode="numeric" maxlength="6" style="font-size:32px;width:7em;text-align:center">
+<p><button onclick="go()" style="font-size:20px;padding:10px 24px">Xem hình</button></p><p id="m"></p>
+<script>async function go(){var r=await fetch('/pair?code='+encodeURIComponent(p.value));
+if(r.ok){location=(await r.json()).browser_url}else{m.textContent='PIN sai, hết hạn hoặc đang tạm khóa.'}}</script>"""
+
 private class MjpegServer(
     private val port: Int,
     private val token: String,
@@ -988,6 +996,14 @@ private class MjpegServer(
                         out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     }
                     out.flush()
+                    return
+                }
+
+                if (path == "/" && suppliedToken.isEmpty()) {
+                    val page = PAIR_PAGE.toByteArray(Charsets.UTF_8)
+                    val out = socket.getOutputStream()
+                    out.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.write(page); out.flush()
                     return
                 }
 

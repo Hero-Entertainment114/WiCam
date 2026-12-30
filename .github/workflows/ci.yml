@@ -161,8 +161,12 @@ jobs:
           overwrite: true
 
   windows-python:
-    name: Windows receiver checks
-    runs-on: windows-latest
+    name: Desktop checks
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     permissions:
       contents: read
