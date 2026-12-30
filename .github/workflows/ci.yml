@@ -5,8 +5,6 @@ on:
     branches:
       - main
       - master
-    tags:
-      - 'v*'
   pull_request:
     branches:
       - main
@@ -80,8 +78,17 @@ jobs:
             exit 1
           fi
 
+          VERSION_NAME=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\1/p' \
+            "${GITHUB_WORKSPACE}/android/app/build.gradle.kts" | head -n 1)
+          if [[ -z "$VERSION_NAME" ]]; then
+            echo "ERROR: Could not read versionName from android/app/build.gradle.kts" >&2
+            exit 1
+          fi
+          RELEASE_TAG="v${VERSION_NAME}"
+
           mkdir -p "${GITHUB_WORKSPACE}/dist"
           cp "$APK_SOURCE" "${GITHUB_WORKSPACE}/dist/WiCam-debug.apk"
+          printf '%s\n' "$RELEASE_TAG" > "${GITHUB_WORKSPACE}/dist/release-tag.txt"
           (
             cd "${GITHUB_WORKSPACE}/dist"
             sha256sum WiCam-debug.apk > SHA256SUMS.txt
@@ -89,11 +96,15 @@ jobs:
 
           APK_SIZE=$(stat -c '%s' "${GITHUB_WORKSPACE}/dist/WiCam-debug.apk")
           echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
-          echo "APK packaged: dist/WiCam-debug.apk (${APK_SIZE} bytes)"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "APK packaged: dist/WiCam-debug.apk (${APK_SIZE} bytes), release tag ${RELEASE_TAG}"
 
           {
             echo "### Android APK created"
             echo "- File: WiCam-debug.apk"
+            echo "- App version: ${VERSION_NAME}"
+            echo "- Release tag: ${RELEASE_TAG}"
             echo "- Size: ${APK_SIZE} bytes"
             echo "- SHA-256: $(cut -d ' ' -f 1 "${GITHUB_WORKSPACE}/dist/SHA256SUMS.txt")"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -113,6 +124,7 @@ jobs:
           path: |
             ${{ github.workspace }}/dist/WiCam-debug.apk
             ${{ github.workspace }}/dist/SHA256SUMS.txt
+            ${{ github.workspace }}/dist/release-tag.txt
           if-no-files-found: error
           retention-days: 30
           overwrite: true
@@ -156,16 +168,28 @@ jobs:
         run: python -m pytest windows/tests -q
 
   release:
-    name: Publish GitHub Release
+    name: Publish APK to GitHub Release automatically
     runs-on: ubuntu-latest
     needs:
       - android
       - windows-python
-    # A release is created only when a v* tag is pushed and all CI checks pass.
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Every successful main/master build publishes. PRs never publish.
+    if: >-
+      success() &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: write
+    concurrency:
+      group: wicam-release-publish
+      cancel-in-progress: false
     steps:
+      - name: Checkout exact validated commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
       - name: Download verified APK artifact
         uses: actions/download-artifact@v8
         with:
@@ -178,17 +202,51 @@ jobs:
           set -euo pipefail
           test -s dist/WiCam-debug.apk
           test -s dist/SHA256SUMS.txt
+          test -s dist/release-tag.txt
           cd dist
           sha256sum --check SHA256SUMS.txt
 
-      - name: Publish APK to GitHub Release
+      - name: Point the version tag at the validated commit
+        id: release_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_TAG=$(tr -d '\r\n' < dist/release-tag.txt)
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid release tag from Gradle versionName: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          # This repository uses a rolling release while the current app version
+          # is being finalized: keep one tag and move it to the newest validated
+          # main/master commit so the tag source and APK asset stay in sync.
+          git tag -f "$RELEASE_TAG" "$GITHUB_SHA"
+          git push --force origin "refs/tags/$RELEASE_TAG"
+
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create release or replace its APK assets
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+        shell: bash
         run: |
-          gh release create "$RELEASE_TAG" \
-            dist/WiCam-debug.apk \
-            dist/SHA256SUMS.txt \
-            --title "WiCam ${RELEASE_TAG}" \
-            --generate-notes \
-            --verify-tag
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              dist/WiCam-debug.apk \
+              dist/SHA256SUMS.txt \
+              --clobber
+            gh release edit "$RELEASE_TAG" --title "WiCam ${RELEASE_TAG}"
+            echo "Updated existing release ${RELEASE_TAG} with the newest validated APK." >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh release create "$RELEASE_TAG" \
+              dist/WiCam-debug.apk \
+              dist/SHA256SUMS.txt \
+              --title "WiCam ${RELEASE_TAG}" \
+              --generate-notes \
+              --verify-tag
+            echo "Created release ${RELEASE_TAG} and uploaded the validated APK." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo "Release URL: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"

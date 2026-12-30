@@ -95,8 +95,9 @@ def test_pair_response_contains_obs_browser_source_endpoint() -> None:
 
 
 def test_pair_exchange_is_atomic_and_one_time() -> None:
-    assert 'pairingExchangeProvider = { code -> exchangePairingCode(code) }' in STREAMING_SERVICE
-    assert 'private fun exchangePairingCode(candidate: String): String?' in STREAMING_SERVICE
+    assert 'pairingExchangeProvider = { code, requestHost -> exchangePairingCode(code, requestHost) }' in STREAMING_SERVICE
+    assert 'private fun exchangePairingCode(candidate: String, requestHost: String?): String?' in STREAMING_SERVICE
+    assert 'pairingBaseUrlFromHost(requestHost)' in STREAMING_SERVICE
     assert 'pairingResultProvider' not in STREAMING_SERVICE
     assert 'pairingProvider' not in STREAMING_SERVICE
 
@@ -135,7 +136,7 @@ def test_pairing_pin_is_normalized_and_endpoint_host_validated() -> None:
 
 def test_android_ui_is_scrollable_and_shows_pairing_instructions() -> None:
     assert "ScrollView(this)" in MAIN_ACTIVITY
-    assert "Chọn điện thoại trên WiCam PC" in MAIN_ACTIVITY
+    assert "Trên WiCam PC, chọn USB ADB hoặc Wi-Fi" in MAIN_ACTIVITY
     assert "PIN chỉ dùng một lần" in MAIN_ACTIVITY
 
 
@@ -152,9 +153,63 @@ def test_desktop_preview_defaults_to_lightweight_mode() -> None:
 
 def test_pairing_preflights_phone_health_before_pin_exchange() -> None:
     assert 'health_url = base_url.rstrip("/") + "/health"' in PC_CLIENT
-    assert 'health.get("ready") is not True' in PC_CLIENT
+    assert 'candidate.get("ready") is True' in PC_CLIENT
     assert 'path == "/health"' in STREAMING_SERVICE
 
 def test_pairing_failure_explains_pin_expiry_and_network_errors() -> None:
     assert "PIN không hợp lệ, đã dùng, hết hạn" in PC_CLIENT
     assert "Kiểm tra cùng Wi-Fi" in PC_CLIENT
+
+
+def test_usb_pairing_accepts_only_loopback_or_phone_lan_host():
+    assert 'host == "127.0.0.1"' in STREAMING_SERVICE
+    assert 'host.equals("localhost", ignoreCase = true)' in STREAMING_SERVICE
+    assert "port != SERVER_PORT" in STREAMING_SERVICE
+    assert "requestHost = line.substringAfter(':').trim()" in STREAMING_SERVICE
+
+
+def test_windows_usb_transport_uses_adb_forward_and_dynamic_local_port():
+    adb_transport = (ROOT / "windows" / "adb_transport.py").read_text(encoding="utf-8")
+    assert '"--no-rebind"' in adb_transport
+    assert 'f"tcp:{remote_port}", f"tcp:{remote_port}"' in adb_transport
+    assert '"forward", "tcp:0", f"tcp:{remote_port}"' in adb_transport
+    assert '"forward", "--remove", f"tcp:{handle.local_port}"' in adb_transport
+    assert "release_all()" in PC_CLIENT
+    assert 'self.transport_var = tk.StringVar(value="Tự động (USB ưu tiên)")' in PC_CLIENT
+
+
+def test_usb_transport_does_not_enable_tcpip_debugging_or_remove_all_forwards():
+    adb_transport = (ROOT / "windows" / "adb_transport.py").read_text(encoding="utf-8").lower()
+    assert '"tcpip"' not in adb_transport
+    assert '"--remove-all"' not in adb_transport
+
+
+def test_usb_pair_worker_tracks_forward_until_disconnect_and_cleans_on_close():
+    assert 'self.active_adb_forward = data.get("adb_forward")' in PC_CLIENT
+    assert "self.adb_manager.release_forward(self.active_adb_forward)" in PC_CLIENT
+    assert "self.adb_manager.release_all()" in PC_CLIENT
+    assert "self.closing.is_set()" in PC_CLIENT
+
+
+def test_android_ui_explains_usb_mode_without_wifi_ip():
+    assert "USB ADB vẫn có thể kết nối qua cáp" in MAIN_ACTIVITY
+    assert "sao chép URL OBS từ máy tính" in MAIN_ACTIVITY
+    assert "USB ADB vẫn dùng được dù không có Wi-Fi" in MAIN_ACTIVITY
+
+
+def test_pairing_waits_for_android_server_to_become_ready():
+    assert "health_deadline = time.monotonic() + 8.0" in PC_CLIENT
+    assert "self.closing.wait(0.4)" in PC_CLIENT
+    assert "APK có hỗ trợ USB ADB" in PC_CLIENT
+
+
+def test_usb_mode_mic_status_mentions_both_transports() -> None:
+    assert 'Microphone đang truyền qua Wi-Fi hoặc USB ADB.' in MAIN_ACTIVITY
+    assert 'Microphone đang truyền qua Wi-Fi.' not in MAIN_ACTIVITY
+
+
+def test_usb_readme_documents_stable_port_before_dynamic_fallback() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "forward --no-rebind tcp:8765 tcp:8765" in readme
+    assert "falls back to ADB `tcp:0` allocation" in readme
+    assert "creates one temporary `adb forward tcp:0 tcp:8765` mapping" not in readme

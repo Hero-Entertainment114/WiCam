@@ -43,6 +43,7 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.ArrayDeque
@@ -188,20 +189,39 @@ class StreamingService : LifecycleService() {
         return true
     }
 
-    /** Validate and consume the one-time PIN atomically, then return the session URLs. */
+    /** Resolve the request's reachable origin for either LAN or adb-forward transport. */
+    private fun pairingBaseUrlFromHost(requestHost: String?): String? {
+        val rawHost = requestHost?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val uri = try { URI("http://$rawHost") } catch (_: Exception) { return null }
+        val host = uri.host ?: return null
+        if (uri.rawUserInfo != null || (uri.rawPath.isNotEmpty() && uri.rawPath != "/") || uri.rawQuery != null || uri.rawFragment != null) return null
+        val port = if (uri.port == -1) SERVER_PORT else uri.port
+        if (port !in 1..65535) return null
+
+        // For USB ADB forwarding, the Windows client connects through loopback
+        // and ADB maps that ephemeral host port to the phone's SERVER_PORT.
+        // For Wi-Fi, accept only the phone's own current IPv4 address/port.
+        val isLoopback = host == "127.0.0.1" || host.equals("localhost", ignoreCase = true)
+        val localIps = setOfNotNull(findLocalIpv4(), currentIp)
+        if (isLoopback) return "http://$host:$port"
+        if (host !in localIps || port != SERVER_PORT) return null
+        currentIp = host
+        return "http://$host:$port"
+    }
+
+    /** Validate and consume the one-time PIN atomically, then return URLs reachable on this transport. */
     @Synchronized
-    private fun exchangePairingCode(candidate: String): String? {
+    private fun exchangePairingCode(candidate: String, requestHost: String?): String? {
         if (!candidate.matches(Regex("[0-9]{6}"))) return null
-        val ip = findLocalIpv4() ?: currentIp ?: return null
-        currentIp = ip
+        val endpointBase = pairingBaseUrlFromHost(requestHost) ?: return null
         if (!consumePairingCode(candidate)) return null
         return JSONObject()
             .put("app", "WiCam")
             .put("paired", true)
             .put("device", Build.MODEL)
-            .put("video_url", "http://$ip:$SERVER_PORT/video?token=$accessToken")
-            .put("audio_url", "http://$ip:$SERVER_PORT/audio?token=$accessToken")
-            .put("browser_url", "http://$ip:$SERVER_PORT/?token=$accessToken")
+            .put("video_url", "$endpointBase/video?token=$accessToken")
+            .put("audio_url", "$endpointBase/audio?token=$accessToken")
+            .put("browser_url", "$endpointBase/?token=$accessToken")
             .put("audio_sample_rate", activeAudioRate)
             .toString()
     }
@@ -376,7 +396,7 @@ class StreamingService : LifecycleService() {
                 audioSequenceProvider = { audioNumber.get() },
                 audioActiveProvider = { micEnabled },
                 audioRateProvider = { activeAudioRate },
-                pairingExchangeProvider = { code -> exchangePairingCode(code) }
+                pairingExchangeProvider = { code, requestHost -> exchangePairingCode(code, requestHost) }
             )
             server.start()
             mjpegServer = server
@@ -832,7 +852,7 @@ private class MjpegServer(
     private val audioSequenceProvider: () -> Long,
     private val audioActiveProvider: () -> Boolean,
     private val audioRateProvider: () -> Int,
-    private val pairingExchangeProvider: (String) -> String?
+    private val pairingExchangeProvider: (String, String?) -> String?
 ) {
     @Volatile private var running = false
     @Volatile private var serverSocket: java.net.ServerSocket? = null
@@ -902,7 +922,14 @@ private class MjpegServer(
                 val requestParts = requestLine.split(' ')
                 val method = requestParts.getOrNull(0) ?: "GET"
                 val target = requestParts.getOrNull(1) ?: "/"
-                while (true) { val line = reader.readLine() ?: break; if (line.isEmpty()) break }
+                var requestHost: String? = null
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                    if (line.startsWith("Host:", ignoreCase = true)) {
+                        requestHost = line.substringAfter(':').trim()
+                    }
+                }
                 val path = target.substringBefore('?')
                 val query = target.substringAfter('?', "")
                 val suppliedToken = query.split('&').firstOrNull { it.startsWith("token=") }?.substringAfter('=') ?: ""
@@ -930,7 +957,7 @@ private class MjpegServer(
                     // One atomic operation resolves the LAN address, validates/consumes the
                     // one-time PIN, and creates the session response. This prevents the old
                     // two-callback race where URL creation and PIN consumption could diverge.
-                    val payload = if (method == "GET" && code.length == 6) pairingExchangeProvider(code) else null
+                    val payload = if (method == "GET" && code.length == 6) pairingExchangeProvider(code, requestHost) else null
                     if (payload != null) {
                         val body = payload.toByteArray(Charsets.UTF_8)
                         out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))

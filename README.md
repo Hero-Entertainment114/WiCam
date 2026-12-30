@@ -1,6 +1,6 @@
-# WiCam 1.2.1 · Performance / Background / Multi-app output
+# WiCam 1.2.1 · USB Direct + Wi-Fi · OBS / Multi-app output
 
-WiCam biến camera Android thành nguồn webcam qua Wi-Fi nội bộ. Đường xuất webcam khuyến nghị là:
+WiCam biến camera Android thành nguồn webcam qua USB ADB hoặc Wi-Fi nội bộ. Đường xuất webcam khuyến nghị là:
 
 **WiCam Android → OBS Browser Source → OBS Virtual Camera → Discord / Zalo PC / TikTok LIVE Studio / Messenger web / Zoom / Meet / Teams**
 
@@ -75,3 +75,32 @@ python -m pytest -q windows/tests
 ```
 
 Kết quả: **51 tests passed**. Đã kiểm tra cú pháp YAML workflow, parse Android XML và các regression sentinel cho lỗi đã sửa trước đây. Không có Android SDK/Gradle hoặc thiết bị Android/OBS trong môi trường này, nên chưa thể xác nhận Kotlin compile, Android Lint, phát camera khi khóa màn hình, hay OBS Virtual Camera end-to-end. Chỉ coi bản này là source candidate cho tới khi GitHub CI và thử nghiệm thiết bị thật đều đạt.
+
+## USB Direct Mode (ADB port forwarding)
+
+WiCam supports an optional USB transport alongside the existing Wi-Fi transport. The Android server still listens on its existing local TCP port `8765`; Windows first requests a stable host port `8765` using `--no-rebind`, then falls back to ADB's `tcp:0` allocator if that port is already occupied. It forwards the selected host port to the phone's `tcp:8765`.
+
+### Requirements
+
+1. Install the official Android SDK Platform-Tools on Windows: https://developer.android.com/tools/releases/platform-tools
+2. Enable Developer options and USB debugging on the Android phone.
+3. Connect a USB data cable, unlock the phone, and accept the computer's RSA authorization prompt.
+4. Start WiCam Android and press Start Streaming before pairing from Windows.
+
+WiCam Windows discovers physical USB ADB devices and first requests the stable mapping `adb forward --no-rebind tcp:8765 tcp:8765`. If the PC port `8765` is already occupied, it falls back to ADB `tcp:0` allocation and pairs through `http://127.0.0.1:<allocated-port>`; otherwise the URL is `http://127.0.0.1:8765`. The Android pairing response uses the validated request Host header, so the returned video/audio/OBS URLs stay on the USB tunnel instead of incorrectly pointing at a Wi-Fi IP. The stable-port preference also keeps the OBS Browser Source URL consistent across normal reconnects. On disconnect or application exit, WiCam removes only the exact forwarding it created. It does not enable TCP/IP debugging or run `adb forward --remove-all`.
+
+### Connection modes
+
+- **Auto (USB first):** finds USB ADB devices first, then Wi-Fi devices.
+- **USB · ADB:** only scans physical USB ADB devices. It does not require the phone and PC to share Wi-Fi.
+- **Wi-Fi:** retains the original UDP discovery flow.
+
+If an ADB device is shown as `unauthorized`, unlock the phone and accept the RSA prompt, then search again. If ADB is not found, add the SDK `platform-tools` folder to PATH or set `WICAM_ADB_PATH` to the full `adb.exe` path.
+
+ADB port-forwarding reference: https://developer.android.com/tools/adb#forwardports
+
+## Update check and refreshed interface
+See `AUTO-UPDATE-AND-UI.md`. Windows can check the latest GitHub Release and open its official page after confirmation. Android's update button opens the Releases page; installation remains user-confirmed by Android.
+
+### Automatic APK publishing
+Every successful push to `main` or `master` runs the Android build, Android unit tests/lint, and Windows receiver checks. When all checks pass, GitHub Actions creates or updates the Release matching `versionName` in `android/app/build.gradle.kts`, uploads `WiCam-debug.apk` plus `SHA256SUMS.txt`, and moves the matching `vX.Y.Z` tag to the validated commit. Pull requests do not publish. The same version Release is intentionally a rolling build while that version is under development; increase `versionName` only when the next app version is ready.

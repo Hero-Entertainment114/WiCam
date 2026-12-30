@@ -18,6 +18,13 @@ python -m pip install -r requirements.txt
 if errorlevel 1 goto :error
 echo.
 echo WiCam dependencies installed.
+where adb >nul 2>nul
+if errorlevel 1 (
+    echo Optional USB mode: install Android SDK Platform-Tools and add platform-tools to PATH.
+    echo Download: https://developer.android.com/tools/releases/platform-tools
+) else (
+    echo ADB detected. USB Direct mode is available when the phone authorizes this PC.
+)
 echo Run run.bat to launch the PC receiver.
 pause
 exit /b 0

@@ -73,3 +73,8 @@ Video và microphone là hai đường riêng. Để dùng mic điện thoại n
 - Không force-stop WiCam trong Settings. Vuốt khỏi màn hình gần đây/force-stop khác nhau tùy hãng; một số ROM có thể tự dừng foreground service dù app không bị vuốt.
 - Nếu camera vẫn dừng, mở App info → Battery → chọn **Unrestricted** hoặc **Don't optimize**; tắt chế độ tiết kiệm pin trong lúc dùng.
 - WiCam giữ CPU/Wi-Fi lock trong lúc truyền, vì vậy pin có thể hao nhanh hơn. Khi xong, bấm **Dừng phát** để nhả tài nguyên.
+
+
+## Dùng OBS qua USB ADB
+
+Khi WiCam Windows báo kết nối `USB · ADB`, hãy sao chép URL Browser Source từ chính WiCam Windows. URL thường là `http://127.0.0.1:8765/?token=...`; OBS phải chạy trên cùng máy Windows. Không dùng URL loopback này trên máy khác. Nếu cổng 8765 đang bận, WiCam sẽ dùng cổng ADB khác và URL cần được sao chép lại sau khi ghép đôi. Xem `USB-ADB-SETUP.md` để cài Platform-Tools và cấp quyền RSA.

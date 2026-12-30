@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.graphics.drawable.GradientDrawable
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
@@ -46,6 +47,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var qualityButton: Button
     private lateinit var streamButton: Button
     private lateinit var pairingButton: Button
+    private lateinit var updateButton: Button
     private var streamingService: StreamingService? = null
     private var isBound = false
     private var useFrontCamera = false
@@ -99,7 +101,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildUi() {
         val scroll = ScrollView(this).apply {
-            fillViewport = true
+            isFillViewport = true
             setBackgroundColor(0xFF10151D.toInt())
             isVerticalScrollBarEnabled = false
         }
@@ -117,16 +119,25 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(heading, LinearLayout.LayoutParams(-1, dp(38)))
         val subtitle = TextView(this).apply {
-            text = "Webcam Wi-Fi · giữ phát khi thu nhỏ · dùng OBS để chia sẻ nhiều ứng dụng"
+            text = "Webcam Wi-Fi / USB ADB · giữ phát khi thu nhỏ · dùng OBS cho nhiều ứng dụng"
             textSize = 13f
             setTextColor(0xFFABB6C4.toInt())
         }
-        root.addView(subtitle, LinearLayout.LayoutParams(-1, dp(28)))
+        root.addView(subtitle, LinearLayout.LayoutParams(-1, dp(34)))
+
+        val section = TextView(this).apply {
+            text = "CAMERA STUDIO  /  LIVE CONNECTION"
+            textSize = 10f; letterSpacing = 0.12f
+            setTextColor(0xFF7E9AB5.toInt())
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        root.addView(section, LinearLayout.LayoutParams(-1, dp(28)))
 
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
-            setBackgroundColor(0xFF05070A.toInt())
+            background = roundedCard(0xFF070B12.toInt(), dp(18))
+            clipToOutline = true
         }
         root.addView(previewView, LinearLayout.LayoutParams(-1, dp(230)).apply {
             topMargin = dp(8); bottomMargin = dp(12)
@@ -142,7 +153,8 @@ class MainActivity : ComponentActivity() {
         val pairingCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            setBackgroundColor(0xFF1B2939.toInt())
+            background = roundedCard(0xFF172536.toInt(), dp(18))
+            elevation = dp(2).toFloat()
         }
         TextView(this).apply {
             text = "GHÉP ĐÔI AN TOÀN · NHẬP PIN NÀY TRÊN WINDOWS"
@@ -160,13 +172,13 @@ class MainActivity : ComponentActivity() {
         }
         pairingCard.addView(pairingCodeView, LinearLayout.LayoutParams(-1, dp(48)))
         TextView(this).apply {
-            text = "Chọn điện thoại trên WiCam PC, nhập 6 số này rồi nhấn Ghép đôi. PIN chỉ dùng một lần."
+            text = "Trên WiCam PC, chọn USB ADB hoặc Wi-Fi, nhập 6 số này rồi nhấn Ghép đôi. PIN chỉ dùng một lần."
             textSize = 10f
             setTextColor(0xFF9FB1C5.toInt())
             gravity = Gravity.CENTER
         }.also { pairingCard.addView(it, LinearLayout.LayoutParams(-1, dp(34))) }
         addressView = TextView(this).apply {
-            text = "Đang tìm địa chỉ Wi-Fi..."
+            text = "Đang kiểm tra địa chỉ mạng..."
             textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(0xFFBAC7D5.toInt())
@@ -221,7 +233,17 @@ class MainActivity : ComponentActivity() {
             setTextColor(0xFF9FB1C5.toInt())
             gravity = Gravity.CENTER
         }
-        root.addView(performanceView, LinearLayout.LayoutParams(-1, dp(22)))
+        root.addView(performanceView, LinearLayout.LayoutParams(-1, dp(30)))
+
+        updateButton = makeButton("Kiểm tra bản cập nhật", 0xFF243B52.toInt()) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/Hero-Entertainment114/WiCam/releases/latest"))
+                startActivity(intent)
+            } catch (_: Exception) {
+                Toast.makeText(this, "Không thể mở trang cập nhật.", Toast.LENGTH_SHORT).show()
+            }
+        }
+        root.addView(updateButton, LinearLayout.LayoutParams(-1, dp(42)).apply { topMargin = dp(8) })
         setContentView(scroll)
     }
 
@@ -233,6 +255,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun roundedCard(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = radius.toFloat()
+        setStroke(dp(1), 0xFF293B50.toInt())
+    }
 
     private fun ensurePermissionsAndStart() {
         val required = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
@@ -314,7 +342,7 @@ class MainActivity : ComponentActivity() {
             micEnabled = service.isMicEnabled
             micButton.text = if (micEnabled) "Tắt microphone" else "Bật microphone"
             statusView.text = if (micEnabled) {
-                "Microphone đang truyền qua Wi-Fi."
+                "Microphone đang truyền qua Wi-Fi hoặc USB ADB."
             } else {
                 "Không thể bật microphone."
             }
@@ -332,7 +360,7 @@ class MainActivity : ComponentActivity() {
         try {
             ContextCompat.startForegroundService(this, intent)
             if (!isBound) isBound = bindService(intent, connection, Context.BIND_AUTO_CREATE)
-            statusView.text = "Đang bật camera và máy chủ Wi-Fi..."
+            statusView.text = "Đang bật camera và máy chủ Wi-Fi / USB..."
             streamButton.text = "Đang khởi động..."
             uiHandler.postDelayed({
                 if (!isFinishing) {
@@ -383,7 +411,7 @@ class MainActivity : ComponentActivity() {
         if (service.setMicEnabled(next)) {
             micEnabled = next
             micButton.text = if (micEnabled) "Tắt microphone" else "Bật microphone"
-            statusView.text = if (micEnabled) "Microphone đang truyền qua Wi-Fi." else "Đã tắt truyền microphone."
+            statusView.text = if (micEnabled) "Microphone đang truyền qua Wi-Fi hoặc USB ADB." else "Đã tắt truyền microphone."
         } else Toast.makeText(this, "Không bật được microphone. Kiểm tra quyền và thiết bị.", Toast.LENGTH_LONG).show()
     }
 
@@ -402,7 +430,7 @@ class MainActivity : ComponentActivity() {
         val remaining = service.pairingCodeRemainingSeconds
         pairingCodeView.text = service.currentPairingCode.chunked(3).joinToString(" ")
         addressView.text = buildString {
-            append(if (service.localAddress.isNotBlank()) "IP: ${service.localAddress}" else "Đang tìm địa chỉ Wi-Fi...")
+            append(if (service.localAddress.isNotBlank()) "IP Wi-Fi: ${service.localAddress}" else "Không có Wi-Fi IP · USB ADB vẫn có thể kết nối qua cáp")
             append(" · PIN hết hạn sau ${remaining / 60}:${String.format(java.util.Locale.US, "%02d", remaining % 60)}")
             if (service.pairingJustSucceeded) append(" · ĐÃ GHÉP ĐÔI THÀNH CÔNG")
         }
@@ -414,7 +442,11 @@ class MainActivity : ComponentActivity() {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("WiCam OBS Browser Source", url))
             Toast.makeText(this, "Đã sao chép URL OBS Browser Source", Toast.LENGTH_SHORT).show()
-        } else Toast.makeText(this, "Chưa có địa chỉ Wi-Fi. Hãy kiểm tra kết nối mạng.", Toast.LENGTH_SHORT).show()
+        } else Toast.makeText(
+            this,
+            "Chưa có URL Wi-Fi. Với USB ADB, ghép đôi trên WiCam Windows rồi sao chép URL OBS từ máy tính.",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun updateUiFromService() {
@@ -429,8 +461,8 @@ class MainActivity : ComponentActivity() {
         qualityButton.text = "Chất lượng: ${videoPresets[currentPresetIndex].label}"
         streamButton.text = if (service.isStreaming) "Dừng phát" else "Bắt đầu phát"
         statusView.text = when {
-            service.isStreaming && url.isNotBlank() -> "Đang phát qua Wi-Fi. Có thể thu nhỏ ứng dụng."
-            service.isStreaming -> "Đang chờ địa chỉ Wi-Fi..."
+            service.isStreaming && url.isNotBlank() -> "Máy chủ đang phát · có thể kết nối qua Wi-Fi hoặc USB ADB."
+            service.isStreaming -> "Máy chủ đang phát · USB ADB vẫn dùng được dù không có Wi-Fi."
             else -> "Đang dừng. Nhấn Bắt đầu phát để kết nối lại."
         }
     }

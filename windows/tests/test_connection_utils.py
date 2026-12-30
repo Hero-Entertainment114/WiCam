@@ -92,3 +92,17 @@ def test_pair_response_requires_explicit_success_flag() -> None:
     }
     with pytest.raises(ValueError, match="chưa xác nhận PIN"):
         parse_pair_response(payload, "http://192.168.1.12:8765")
+
+
+def test_pair_response_accepts_adb_loopback_forward_endpoint():
+    base_url = "http://127.0.0.1:43127"
+    payload = {
+        "paired": True,
+        "video_url": "http://127.0.0.1:43127/video?token=abc",
+        "audio_url": "http://127.0.0.1:43127/audio?token=abc",
+        "browser_url": "http://127.0.0.1:43127/?token=abc",
+    }
+    parsed = parse_pair_response(payload, base_url)
+    assert parsed["video_url"] == payload["video_url"]
+    assert parsed["audio_url"] == payload["audio_url"]
+    assert parsed["browser_url"] == payload["browser_url"]

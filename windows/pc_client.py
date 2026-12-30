@@ -21,6 +21,8 @@ from PIL import Image, ImageTk
 from video_utils import fit_frame
 from mjpeg_reader import MjpegStreamReader
 from connection_utils import make_pair_url, normalize_pairing_code, parse_pair_response
+from adb_transport import AdbError, AdbManager, ForwardHandle
+from update_checker import check_latest, RELEASES_URL
 
 try:
     import sounddevice as sd
@@ -58,11 +60,12 @@ class WiCamClient:
         self.url_var = tk.StringVar(value="")
         self.device_var = tk.StringVar(value="Chưa tìm thấy điện thoại")
         self.pairing_code_var = tk.StringVar(value="")
+        self.transport_var = tk.StringVar(value="Tự động (USB ưu tiên)")
         self.audio_var = tk.BooleanVar(value=False)
         self.audio_device_var = tk.StringVar(value="Chưa chọn thiết bị âm thanh")
         self.resolution_var = tk.StringVar(value="854 x 480")
         self.fps_var = tk.StringVar(value="15")
-        self.status_var = tk.StringVar(value="Sẵn sàng · Hai thiết bị cần cùng mạng Wi-Fi.")
+        self.status_var = tk.StringVar(value="Sẵn sàng · Có thể kết nối bằng USB ADB hoặc Wi-Fi.")
         self.pair_status_var = tk.StringVar(value="Chưa ghép đôi · Nhập PIN đang hiển thị trên điện thoại.")
         self.metrics_var = tk.StringVar(value="FPS: --  ·  Bitrate: --  ·  Luồng: chờ kết nối")
 
@@ -84,6 +87,10 @@ class WiCamClient:
         self.audio_response_lock = threading.Lock()
         self.stream_reader: Optional[MjpegStreamReader] = None
         self.stream_reader_lock = threading.Lock()
+        self.adb_manager = AdbManager()
+        self.active_adb_forward: Optional[ForwardHandle] = None
+        self.closing = threading.Event()
+        self.lifecycle_lock = threading.RLock()
 
         self._build_ui()
         self._load_audio_devices()
@@ -96,10 +103,11 @@ class WiCamClient:
 
         header = tk.Frame(outer, bg="#0b1220")
         header.pack(fill="x", pady=(0, 14))
+        ttk.Button(header, text="Kiểm tra cập nhật", command=self.check_for_updates).pack(side="right", anchor="ne")
         ttk.Label(header, text="WiCam", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             header,
-            text="ANDROID CAMERA  →  WI-FI  →  OBS / VIRTUAL CAMERA",
+            text="ANDROID CAMERA  →  USB / WI-FI  →  OBS / VIRTUAL CAMERA",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(2, 0))
 
@@ -112,7 +120,15 @@ class WiCamClient:
         right.pack(side="left", fill="both", expand=True)
 
         tk.Label(left, text="KẾT NỐI ĐIỆN THOẠI", bg="#152235", fg="#f4f7fb", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        ttk.Button(left, text="⌕  Tìm điện thoại trong Wi-Fi", command=self.discover_devices).pack(fill="x", pady=(10, 7))
+        tk.Label(left, text="PHƯƠNG THỨC KẾT NỐI", bg="#152235", fg="#a9bbce", font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(8, 3))
+        self.transport_combo = ttk.Combobox(
+            left, textvariable=self.transport_var,
+            values=["Tự động (USB ưu tiên)", "USB · ADB", "Wi-Fi"],
+            state="readonly",
+        )
+        self.transport_combo.pack(fill="x", pady=(0, 8))
+        self.transport_combo.bind("<<ComboboxSelected>>", self._on_transport_changed)
+        ttk.Button(left, text="⌕  Tìm điện thoại USB / Wi-Fi", command=self.discover_devices).pack(fill="x", pady=(0, 7))
         self.device_combo = ttk.Combobox(left, textvariable=self.device_var, state="readonly")
         self.device_combo.pack(fill="x", pady=(0, 12))
         self.device_combo.bind("<<ComboboxSelected>>", self._on_device_selected)
@@ -121,7 +137,13 @@ class WiCamClient:
         self.pairing_entry = ttk.Entry(left, textvariable=self.pairing_code_var, font=("Consolas", 18, "bold"), justify="center")
         self.pairing_entry.configure(foreground="#135f55")
         self.pairing_entry.pack(fill="x", pady=(6, 4))
-        ttk.Label(left, textvariable=self.pair_status_var, wraplength=300).pack(anchor="w", pady=(0, 12))
+        ttk.Label(left, textvariable=self.pair_status_var, wraplength=300).pack(anchor="w", pady=(0, 5))
+        tk.Label(
+            left,
+            text="USB: bật Developer options → USB debugging và chấp nhận hộp thoại RSA trên điện thoại. Wi-Fi không cần ADB.",
+            bg="#152235", fg="#8299b2", justify="left", wraplength=300,
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(0, 9))
 
         ttk.Separator(left).pack(fill="x", pady=7)
         tk.Label(left, text="KẾT NỐI THỦ CÔNG (TÙY CHỌN)", bg="#152235", fg="#a9bbce", font=("Segoe UI", 8, "bold")).pack(anchor="w")
@@ -184,54 +206,101 @@ class WiCamClient:
             self.audio_check.configure(state="disabled")
             self.status_var.set(f"Không liệt kê được thiết bị âm thanh: {error}")
 
+    def _on_transport_changed(self, _event: object = None) -> None:
+        self.selected_device = None
+        self.discovered = {}
+        self.device_var.set("Hãy tìm thiết bị theo phương thức mới")
+        self.device_combo.configure(values=[])
+        self.pairing_code_var.set("")
+        self.pair_status_var.set("Chọn Tìm điện thoại để quét theo phương thức vừa chọn.")
+
+    def check_for_updates(self) -> None:
+        self.status_var.set("Đang kiểm tra bản cập nhật...")
+        def worker() -> None:
+            try:
+                info = check_latest()
+                self.messages.put(("update", info))
+            except Exception as exc:
+                self.messages.put(("update_error", str(exc)))
+        threading.Thread(target=worker, daemon=True).start()
+
     def discover_devices(self) -> None:
         if getattr(self, "_discovering", False):
             return
         self._discovering = True
-        self.device_var.set("Đang tìm WiCam...")
-        self.device_combo.configure(values=["Đang tìm WiCam..."])
-        threading.Thread(target=self._discover_worker, daemon=True, name="WiCam-discovery-client").start()
+        mode = self.transport_var.get()
+        self.device_var.set("Đang tìm thiết bị...")
+        self.device_combo.configure(values=["Đang tìm thiết bị..."])
+        threading.Thread(
+            target=self._discover_worker, args=(mode,), daemon=True,
+            name="WiCam-device-discovery",
+        ).start()
 
-    def _discover_worker(self) -> None:
+    def _discover_worker(self, mode: str) -> None:
         found: dict[str, dict[str, Any]] = {}
-        discovery_error: Optional[str] = None
-        sock: Optional[socket.socket] = None
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            sock.settimeout(0.25)
-            sock.bind(("", 0))
-            # Send repeatedly because phone Wi-Fi chipsets may briefly sleep.
-            deadline = time.monotonic() + 2.5
-            next_send = 0.0
-            while time.monotonic() < deadline:
-                now = time.monotonic()
-                if now >= next_send:
-                    sock.sendto(DISCOVERY_REQUEST, ("255.255.255.255", DISCOVERY_PORT))
-                    next_send = now + 0.45
-                try:
-                    payload, address = sock.recvfrom(4096)
-                    data = json.loads(payload.decode("utf-8", errors="replace"))
-                    if data.get("app") == "WiCam" and data.get("base_url"):
-                        data.setdefault("ip", address[0])
-                        label = str(data.get("name") or f"WiCam · {data['ip']}")
-                        found[label] = data
-                except socket.timeout:
-                    continue
-                except (ValueError, UnicodeDecodeError):
-                    continue
-        except OSError as error:
-            discovery_error = f"Không tìm được điện thoại: {error}"
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-            self._discovering = False
-            self.messages.put(("devices", found))
-            if discovery_error:
-                self.messages.put(("error", discovery_error))
+        problems: list[str] = []
+        pending_usb: list[tuple[str, dict[str, Any]]] = []
+        if mode in ("Tự động (USB ưu tiên)", "USB · ADB"):
+            try:
+                usb_devices = self.adb_manager.list_usb_devices()
+                # Prefer authorized USB devices. In Auto mode, defer unauthorized
+                # entries until after Wi-Fi so a stale RSA prompt cannot hide Wi-Fi.
+                usb_devices.sort(key=lambda item: (item.state != "device", item.label.casefold()))
+                for device in usb_devices:
+                    label = device.label
+                    item = {
+                        "transport": "usb",
+                        "serial": device.serial,
+                        "state": device.state,
+                        "name": device.model or device.product or "Android USB",
+                        "ip": "USB / ADB",
+                    }
+                    if device.state == "device" or mode == "USB · ADB":
+                        found[label] = item
+                    else:
+                        pending_usb.append((label, item))
+            except AdbError as error:
+                problems.append(str(error))
+
+        if mode in ("Tự động (USB ưu tiên)", "Wi-Fi"):
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.settimeout(0.25)
+                sock.bind(("", 0))
+                deadline = time.monotonic() + 2.5
+                next_send = 0.0
+                while time.monotonic() < deadline:
+                    now = time.monotonic()
+                    if now >= next_send:
+                        sock.sendto(DISCOVERY_REQUEST, ("255.255.255.255", DISCOVERY_PORT))
+                        next_send = now + 0.45
+                    try:
+                        payload, address = sock.recvfrom(4096)
+                        data = json.loads(payload.decode("utf-8", errors="replace"))
+                        if data.get("app") == "WiCam" and data.get("base_url"):
+                            data.setdefault("ip", address[0])
+                            label = f"Wi-Fi · {data.get('name') or address[0]}"
+                            data["transport"] = "wifi"
+                            found[label] = data
+                    except socket.timeout:
+                        continue
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+            except OSError as error:
+                problems.append(f"Wi-Fi discovery: {error}")
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+        for label, item in pending_usb:
+            found[label] = item
+        self._discovering = False
+        self.messages.put(("devices", {"items": found, "mode": mode, "problems": problems}))
 
     def _on_device_selected(self, _event: object = None) -> None:
         device = self.discovered.get(self.device_var.get())
@@ -241,9 +310,17 @@ class WiCamClient:
             self.url_var.set("")
             self.browser_url = ""
             self.paired_audio_url = ""
-            self.pair_status_var.set(f"Đã chọn {device.get('name')} · nhập PIN mới trên điện thoại.")
             self.copy_url_button.configure(state="disabled")
-            self.status_var.set(f"Đã chọn {device.get('name')} · {device.get('ip')}. PIN sẽ được xác thực trước khi nhận video.")
+            if device.get("transport") == "usb":
+                if device.get("state") == "device":
+                    self.pair_status_var.set("Đã nhận diện USB · ADB sẽ tạo cổng riêng khi ghép đôi.")
+                    self.status_var.set("USB sẵn sàng. Nhập PIN trên điện thoại; không cần chung Wi-Fi.")
+                else:
+                    self.pair_status_var.set(f"Thiết bị USB chưa sẵn sàng: {device.get('state')}.")
+                    self.status_var.set("Mở khóa điện thoại và chấp nhận hộp thoại USB debugging/RSA.")
+            else:
+                self.pair_status_var.set(f"Đã chọn {device.get('name')} · nhập PIN đang hiển thị trên điện thoại.")
+                self.status_var.set(f"Đã chọn {device.get('name')} · {device.get('ip')}. PIN sẽ được xác thực trước khi nhận video.")
 
     def copy_obs_url(self) -> None:
         browser_url = self.browser_url
@@ -288,22 +365,32 @@ class WiCamClient:
         code_text = self.pairing_code_var.get().strip()
         if code_text:
             device = self.selected_device
-            if not device or not device.get("base_url"):
-                messagebox.showerror("Chưa chọn điện thoại", "Hãy tìm và chọn điện thoại trước khi nhập PIN.")
+            if not device:
+                messagebox.showerror("Chưa chọn điện thoại", "Hãy tìm và chọn điện thoại USB hoặc Wi-Fi trước khi nhập PIN.")
+                return
+            if device.get("transport") == "usb" and device.get("state") != "device":
+                usb_state = str(device.get("state") or "unknown")
+                if usb_state == "unauthorized":
+                    detail = "Mở khóa điện thoại, bật USB debugging và chấp nhận hộp thoại RSA. Sau đó tìm thiết bị lại."
+                elif usb_state == "offline":
+                    detail = "Thiết bị đang offline. Rút/cắm lại cáp, mở khóa điện thoại và chạy adb devices -l để kiểm tra."
+                else:
+                    detail = f"ADB đang báo trạng thái '{usb_state}'. Kiểm tra cáp, driver USB và USB debugging."
+                messagebox.showerror("USB chưa sẵn sàng", detail)
                 return
             try:
                 code = normalize_pairing_code(code_text)
-                pair_url = make_pair_url(str(device["base_url"]), code)
             except ValueError as error:
                 messagebox.showerror("Mã ghép đôi không hợp lệ", str(error))
                 return
             self.connecting = True
             self.connect_button.configure(state="disabled", text="Đang xác thực PIN…")
-            self.pair_status_var.set("Đang gửi PIN tới điện thoại để xác thực…")
-            self.status_var.set("Đang ghép đôi. Giao diện vẫn hoạt động, vui lòng chờ phản hồi từ điện thoại.")
+            self.pair_status_var.set("Đang chuẩn bị kết nối và xác thực PIN…")
+            transport_label = "USB · ADB" if device.get("transport") == "usb" else "Wi-Fi"
+            self.status_var.set(f"Đang ghép đôi qua {transport_label}. Giao diện vẫn hoạt động.")
             threading.Thread(
                 target=self._pair_worker,
-                args=(pair_url, str(device["base_url"]), width, height, preview_fps, audio_device),
+                args=(device.copy(), code, width, height, preview_fps, audio_device),
                 daemon=True,
                 name="WiCam-pairing",
             ).start()
@@ -321,24 +408,58 @@ class WiCamClient:
         self._start_streams(video_url, audio_url, browser_url, width, height, preview_fps, audio_device)
 
     def _pair_worker(
-        self, pair_url: str, base_url: str, width: int, height: int,
+        self, device: dict[str, Any], code: str, width: int, height: int,
         preview_fps: int, audio_device: Optional[int]
     ) -> None:
+        forward_handle: Optional[ForwardHandle] = None
         try:
+            if device.get("transport") == "usb":
+                serial = str(device.get("serial") or "")
+                forward_handle = self.adb_manager.create_wicam_forward(serial)
+                if self.closing.is_set():
+                    self.adb_manager.release_forward(forward_handle)
+                    forward_handle = None
+                    return
+                base_url = forward_handle.base_url
+                transport_label = "USB · ADB"
+            else:
+                base_url = str(device.get("base_url") or "").rstrip("/")
+                if not base_url:
+                    raise RuntimeError("Thiết bị Wi-Fi không có địa chỉ máy chủ hợp lệ. Hãy tìm điện thoại lại.")
+                transport_label = "Wi-Fi"
+
+            pair_url = make_pair_url(base_url, code)
             health_url = base_url.rstrip("/") + "/health"
             health_request = urllib.request.Request(
                 health_url,
                 headers={"User-Agent": "WiCam-Windows/1.2.1", "Cache-Control": "no-store"},
             )
-            try:
-                with urllib.request.urlopen(health_request, timeout=3) as health_response:
-                    health = json.loads(health_response.read(2048).decode("utf-8"))
-            except urllib.error.HTTPError as health_error:
-                if health_error.code == 404:
-                    raise RuntimeError("Ứng dụng Android chưa có endpoint kiểm tra kết nối. Hãy cập nhật APK WiCam cùng bản source này.") from health_error
-                raise
-            if health.get("app") != "WiCam" or health.get("ready") is not True:
-                raise RuntimeError("Điện thoại có phản hồi nhưng máy chủ WiCam chưa sẵn sàng. Mở WiCam và bật Bắt đầu phát.")
+            health: Optional[dict[str, Any]] = None
+            health_last_error = "chưa có phản hồi"
+            health_deadline = time.monotonic() + 8.0
+            while time.monotonic() < health_deadline and not self.closing.is_set():
+                try:
+                    with urllib.request.urlopen(health_request, timeout=1.5) as health_response:
+                        candidate = json.loads(health_response.read(2048).decode("utf-8"))
+                    if candidate.get("app") == "WiCam" and candidate.get("ready") is True:
+                        health = candidate
+                        break
+                    health_last_error = "máy chủ Android chưa báo ready"
+                except urllib.error.HTTPError as health_error:
+                    if health_error.code == 404:
+                        raise RuntimeError("APK Android chưa có endpoint /health. Hãy cài APK có hỗ trợ USB ADB và endpoint kiểm tra kết nối.") from health_error
+                    health_last_error = f"HTTP {health_error.code}"
+                except (urllib.error.URLError, TimeoutError, ValueError) as health_error:
+                    health_last_error = str(getattr(health_error, "reason", health_error))
+                if self.closing.wait(0.4):
+                    return
+            if self.closing.is_set():
+                return
+            if health is None:
+                raise RuntimeError(
+                    f"Không thấy máy chủ WiCam sẵn sàng sau 8 giây ({health_last_error}). "
+                    "Giữ WiCam Android đang phát rồi thử lại."
+                )
 
             request = urllib.request.Request(
                 pair_url,
@@ -349,33 +470,48 @@ class WiCamClient:
             endpoints = parse_pair_response(payload, base_url)
             if payload.get("paired") is not True:
                 raise RuntimeError("Điện thoại chưa xác nhận ghép đôi.")
-            self.messages.put(("paired", {
-                **endpoints,
-                "device": str(payload.get("device") or "Điện thoại WiCam"),
-                "width": width,
-                "height": height,
-                "preview_fps": preview_fps,
-                "audio_device": audio_device,
-            }))
+            with self.lifecycle_lock:
+                if self.closing.is_set():
+                    return
+                self.messages.put(("paired", {
+                    **endpoints,
+                    "device": str(payload.get("device") or device.get("name") or "Điện thoại WiCam"),
+                    "width": width,
+                    "height": height,
+                    "preview_fps": preview_fps,
+                    "audio_device": audio_device,
+                    "adb_forward": forward_handle,
+                    "transport_label": transport_label,
+                }))
+                # Ownership transfers to the UI/client until disconnect or app exit.
+                forward_handle = None
         except urllib.error.HTTPError as error:
             try:
                 error.close()
             except Exception:
                 pass
             if error.code == 403:
-                message = "Điện thoại đã nhận yêu cầu nhưng PIN không hợp lệ, đã dùng, hết hạn hoặc đang tạm khóa. Kiểm tra PIN đang hiển thị trên đúng điện thoại rồi thử lại."
+                message = "PIN không hợp lệ, đã dùng, hết hạn hoặc đang tạm khóa. Kiểm tra PIN mới trên điện thoại."
             else:
                 message = f"Điện thoại trả về HTTP {error.code}."
             self.messages.put(("pair_error", message))
         except urllib.error.URLError as error:
             reason = getattr(error, "reason", error)
-            self.messages.put(("pair_error", f"Không kết nối được tới điện thoại ({reason}). Kiểm tra cùng Wi-Fi, IP và quyền mạng/firewall."))
+            if device.get("transport") == "usb":
+                advice = "Kiểm tra APK đang phát, ADB USB debugging/RSA và thử rút/cắm lại cáp."
+            else:
+                advice = "Kiểm tra cùng Wi-Fi, IP và quyền mạng/firewall."
+            self.messages.put(("pair_error", f"Không kết nối được tới điện thoại ({reason}). {advice}"))
         except Exception as error:
             self.messages.put(("pair_error", f"Không ghép đôi được: {error}"))
+        finally:
+            if forward_handle is not None:
+                self.adb_manager.release_forward(forward_handle)
 
     def _start_streams(
         self, video_url: str, audio_url: str, browser_url: str,
-        width: int, height: int, preview_fps: int, audio_device: Optional[int]
+        width: int, height: int, preview_fps: int, audio_device: Optional[int],
+        connection_label: str = "Wi-Fi"
     ) -> None:
         self.url_var.set(video_url)
         self.browser_url = browser_url
@@ -390,7 +526,7 @@ class WiCamClient:
         self.running = True
         self.connect_button.configure(state="disabled", text="Đang kết nối…")
         self.stop_button.configure(state="normal")
-        self.status_var.set("PIN hợp lệ. Đang mở luồng video qua Wi-Fi…")
+        self.status_var.set(f"PIN hợp lệ. Đang mở luồng video qua {connection_label}…")
         self.metrics_var.set("FPS: đo trong 1 giây đầu  ·  Bitrate: đo trong 1 giây đầu")
         self.worker = threading.Thread(
             target=self._stream_worker,
@@ -624,21 +760,34 @@ class WiCamClient:
         try:
             while True:
                 kind, message = self.messages.get_nowait()
-                if kind == "status":
+                if kind == "update":
+                    info = message
+                    if info.available:
+                        if messagebox.askyesno("WiCam Update", f"Có phiên bản {info.latest_version}. Mở trang tải chính thức?"):
+                            import webbrowser
+                            webbrowser.open(info.release_url)
+                        self.status_var.set(f"Có bản cập nhật: {info.latest_version}")
+                    else:
+                        self.status_var.set("WiCam đang ở phiên bản mới nhất.")
+                elif kind == "update_error":
+                    self.status_var.set(f"Không kiểm tra được cập nhật: {message}")
+                elif kind == "status":
                     self.status_var.set(str(message))
                 elif kind == "paired":
                     self.connecting = False
                     self.connect_button.configure(state="disabled", text="Đã ghép đôi · đang kết nối")
                     data = message
+                    self.active_adb_forward = data.get("adb_forward")
                     self._start_streams(
                         data["video_url"], data["audio_url"], data["browser_url"],
-                        int(data["width"]), int(data["height"]), int(data["preview_fps"]), data["audio_device"]
+                        int(data["width"]), int(data["height"]), int(data["preview_fps"]),
+                        data["audio_device"], str(data.get("transport_label") or "Wi-Fi")
                     )
-                    self.pair_status_var.set(f"ĐÃ GHÉP ĐÔI · {data['device']} · PIN đã được xác thực.")
+                    self.pair_status_var.set(f"ĐÃ GHÉP ĐÔI · {data['device']} · {data.get('transport_label', 'Wi-Fi')}.")
                 elif kind == "pair_error":
                     self.connecting = False
                     self.connect_button.configure(state="normal", text="Ghép đôi & kết nối")
-                    self.pair_status_var.set("Ghép đôi thất bại · kiểm tra PIN và mạng Wi-Fi.")
+                    self.pair_status_var.set("Ghép đôi thất bại · kiểm tra PIN, thiết bị và phương thức kết nối.")
                     self.status_var.set(str(message))
                     messagebox.showerror("Ghép đôi thất bại", str(message))
                 elif kind == "metrics":
@@ -653,18 +802,34 @@ class WiCamClient:
                 elif kind == "audio_error":
                     self.status_var.set(str(message) + " · Video vẫn tiếp tục.")
                 elif kind == "devices":
-                    self.discovered = message
+                    result = message
+                    self.discovered = result["items"]
                     names = list(self.discovered)
                     self.device_combo.configure(values=names)
                     if names:
                         self.device_var.set(names[0])
                         self._on_device_selected()
-                        self.status_var.set(f"Tìm thấy {len(names)} điện thoại WiCam. Đã chọn thiết bị đầu tiên.")
+                        usb_count = sum(1 for item in self.discovered.values() if item.get("transport") == "usb" and item.get("state") == "device")
+                        usb_waiting = sum(1 for item in self.discovered.values() if item.get("transport") == "usb" and item.get("state") != "device")
+                        wifi_count = sum(1 for item in self.discovered.values() if item.get("transport") == "wifi")
+                        status = f"Tìm thấy {len(names)} thiết bị · USB sẵn sàng: {usb_count} · cần cấp quyền: {usb_waiting} · Wi-Fi: {wifi_count}."
+                        if result.get("problems") and usb_count == 0 and wifi_count:
+                            status += " USB ADB chưa sẵn sàng; Wi-Fi vẫn dùng được."
+                        self.status_var.set(status)
                     else:
                         self.device_var.set("Không tìm thấy điện thoại")
                         self.device_combo.configure(values=["Không tìm thấy điện thoại"])
-                        self.status_var.set("Không tìm thấy điện thoại. Hai thiết bị phải cùng Wi-Fi và không bật AP/client isolation.")
+                        extra = " | ".join(result.get("problems", []))
+                        if result.get("mode") == "USB · ADB":
+                            base_message = "Không tìm thấy thiết bị USB ADB. Bật USB debugging, mở khóa điện thoại và chấp nhận RSA."
+                        elif result.get("mode") == "Wi-Fi":
+                            base_message = "Không tìm thấy điện thoại Wi-Fi. Kiểm tra cùng mạng và AP/client isolation."
+                        else:
+                            base_message = "Không tìm thấy điện thoại USB hoặc Wi-Fi."
+                        self.status_var.set(base_message + (" · " + extra if extra else ""))
                 elif kind == "stopped":
+                    self.adb_manager.release_forward(self.active_adb_forward)
+                    self.active_adb_forward = None
                     self.running = False
                     self.connecting = False
                     self.audio_stop_event.set()
@@ -699,10 +864,15 @@ class WiCamClient:
         self.root.after(33, self._poll_queues)
 
     def close(self) -> None:
-        self.stop_event.set()
-        self.audio_stop_event.set()
-        self._close_audio_response()
-        self._release_stream_reader()
+        with self.lifecycle_lock:
+            self.closing.set()
+            self.stop_event.set()
+            self.audio_stop_event.set()
+            self._close_audio_response()
+            self._release_stream_reader()
+            self.adb_manager.release_forward(self.active_adb_forward)
+            self.active_adb_forward = None
+            self.adb_manager.release_all()
         self.root.after(150, self.root.destroy)
 
 
