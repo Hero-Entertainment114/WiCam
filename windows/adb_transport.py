@@ -9,7 +9,10 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
+import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -84,6 +87,12 @@ class AdbManager:
             if root:
                 candidates.append(str(Path(root) / "platform-tools" / ("adb.exe" if os.name == "nt" else "adb")))
 
+        exe = "adb.exe" if os.name == "nt" else "adb"
+        folders = [Path(__file__).resolve().parent / "platform-tools"]
+        if os.name == "nt":
+            folders += [Path.home() / "Downloads" / "platform-tools", Path("C:/platform-tools")]
+        candidates += [str(folder / exe) for folder in folders]
+
         for candidate in candidates:
             path = Path(candidate).expanduser()
             if path.is_file():
@@ -136,11 +145,12 @@ class AdbManager:
                 continue
             serial, state = parts[0], parts[1]
             details = " ".join(parts[2:])
-            # A physical USB device is explicitly marked usb: by modern adb.
+            # adb on Windows does not print "usb:", so exclude non-USB transports instead.
             # Exclude emulator and network/TCP transports even if their names
             # happen not to be IPv4 addresses.
             network_serial = bool(re.match(r"^\d{1,3}(?:\.\d{1,3}){3}:\d+$", serial)) or ":" in serial
-            is_usb = "usb:" in details and not serial.startswith("emulator-") and not network_serial
+            network_serial = network_serial or "._adb-tls" in serial
+            is_usb = not serial.startswith("emulator-") and not network_serial
             if not is_usb:
                 continue
             model_match = re.search(r"(?:^|\s)model:([^\s]+)", details)
@@ -155,7 +165,27 @@ class AdbManager:
             ))
         return devices
 
+    def start_server(self) -> None:
+        """Start the daemon without captured pipes; on Windows it would otherwise keep them open and time out."""
+        try:
+            subprocess.Popen(
+                [self.resolve_adb(), "start-server"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).wait(timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # The following command reports an actionable error.
+
+    def restore_forward(self, handle: ForwardHandle) -> None:
+        """Recreate our forward after a cable replug; fails harmlessly if it still exists."""
+        try:
+            self._run(["-s", handle.serial, "forward", "--no-rebind",
+                       f"tcp:{handle.local_port}", f"tcp:{handle.remote_port}"], timeout=4)
+        except AdbError:
+            pass
+
     def list_usb_devices(self) -> list[AdbDevice]:
+        self.start_server()
         output = self._run(["devices", "-l"])
         return self.parse_devices(output)
 
@@ -223,3 +253,18 @@ class AdbManager:
             handles = list(self._owned_forwards)
         for handle in handles:
             self.release_forward(handle)
+
+
+PLATFORM_TOOLS_URL = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+
+
+def download_platform_tools() -> Path:
+    """Fetch Google's official Platform-Tools into this folder (Windows)."""
+    target = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory() as temp:
+        archive = Path(temp) / "platform-tools.zip"
+        with urllib.request.urlopen(PLATFORM_TOOLS_URL, timeout=30) as response, archive.open("wb") as output:
+            shutil.copyfileobj(response, output)
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(target)
+    return target / "platform-tools"

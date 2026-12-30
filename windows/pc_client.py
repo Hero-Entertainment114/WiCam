@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import platform
 import queue
@@ -11,6 +12,8 @@ import tkinter as tk
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
+from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any, Optional
 
@@ -21,41 +24,49 @@ from PIL import Image, ImageTk
 from video_utils import fit_frame
 from mjpeg_reader import MjpegStreamReader
 from connection_utils import make_pair_url, normalize_pairing_code, parse_pair_response
-from adb_transport import AdbError, AdbManager, ForwardHandle
-from update_checker import check_latest, RELEASES_URL
+from adb_transport import AdbError, AdbManager, ForwardHandle, download_platform_tools
+from update_checker import check_latest, CURRENT_VERSION, RELEASES_URL
 
 try:
     import sounddevice as sd
-except ImportError:
+except (ImportError, OSError):  # OSError: PortAudio missing
     sd = None
 
 
 DISCOVERY_PORT = 8766
 DISCOVERY_REQUEST = b"WICAM_DISCOVER_V1"
 PHONE_AUDIO_RATE_FALLBACK = 16000
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+SETTINGS_PATH = Path.home() / ".wicam.json"
+BG, CARD, FIELD, TEXT, MUTED, ACCENT, ON = "#0b0f14", "#151c26", "#222c3a", "#f2f5f8", "#93a3b8", "#6ee7c0", "#1f6f5b"
 
 
 class WiCamClient:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title(f"WiCam Receiver 1.2.1 · {platform.system()}")
-        self.root.geometry("1120x760")
-        self.root.minsize(900, 640)
+        self.root.title(f"WiCam Receiver {CURRENT_VERSION} · {platform.system()}")
+        self.root.geometry("1180x760")
+        self.root.minsize(860, 560)
         self.root.configure(bg="#0b1220")
         self.style = ttk.Style(self.root)
         try:
             self.style.theme_use("clam")
         except tk.TclError:
             pass
-        self.style.configure("TFrame", background="#111b2a")
-        self.style.configure("Card.TFrame", background="#152235")
-        self.style.configure("TLabel", background="#152235", foreground="#e6edf5", font=("Segoe UI", 9))
-        self.style.configure("Title.TLabel", background="#0b1220", foreground="#f4f7fb", font=("Segoe UI", 22, "bold"))
-        self.style.configure("Muted.TLabel", background="#0b1220", foreground="#9aacc0", font=("Segoe UI", 9))
-        self.style.configure("Metric.TLabel", background="#0b1220", foreground="#72dfbd", font=("Segoe UI", 10, "bold"))
-        self.style.configure("TButton", font=("Segoe UI", 9, "bold"), padding=(10, 7))
-        self.style.configure("TCheckbutton", background="#152235", foreground="#e6edf5")
-        self.style.configure("TCombobox", padding=5)
+        st = self.style
+        st.configure(".", background=CARD, foreground=TEXT, font=("Segoe UI", 10),
+                     bordercolor=FIELD, lightcolor=FIELD, darkcolor=FIELD, troughcolor=BG)
+        st.configure("Vertical.TScrollbar", background=FIELD, arrowcolor=MUTED)
+        st.configure("TButton", background=FIELD, padding=(10, 8), borderwidth=0, focuscolor=ACCENT)
+        st.map("TButton", background=[("disabled", CARD), ("active", "#2e3b4d")], foreground=[("disabled", "#5d6b7e")])
+        st.configure("Accent.TButton", background=ON, font=("Segoe UI", 11, "bold"))
+        st.map("Accent.TButton", background=[("disabled", CARD), ("active", "#278a71")])
+        st.configure("TCombobox", fieldbackground=FIELD, background=FIELD, arrowcolor=TEXT, padding=5)
+        st.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", TEXT)])
+        st.configure("TEntry", fieldbackground=FIELD, insertcolor=TEXT, padding=6)
+        st.map("TCheckbutton", background=[("active", CARD)])
+        for option, value in (("background", FIELD), ("foreground", TEXT), ("selectBackground", ON)):
+            self.root.option_add(f"*TCombobox*Listbox.{option}", value)
 
         self.url_var = tk.StringVar(value="")
         self.device_var = tk.StringVar(value="Chưa tìm thấy điện thoại")
@@ -92,93 +103,181 @@ class WiCamClient:
         self.closing = threading.Event()
         self.lifecycle_lock = threading.RLock()
 
+        self.mirror_var = tk.BooleanVar(value=False)
+        self.rotation = 0
+        self.last_jpeg: Optional[bytes] = None
         self._build_ui()
         self._load_audio_devices()
+        self._load_settings()
+        self.root.after(400, self.discover_devices)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(33, self._poll_queues)
 
     def _build_ui(self) -> None:
-        outer = tk.Frame(self.root, bg="#0b1220")
-        outer.pack(fill="both", expand=True, padx=18, pady=16)
+        def label(parent: tk.Widget, text: str = "", color: str = MUTED, size: int = 9, **kw: Any) -> tk.Label:
+            kw.setdefault("bg", CARD)
+            return tk.Label(parent, text=text, fg=color, font=("Segoe UI", size), justify="left", anchor="w", **kw)
 
-        header = tk.Frame(outer, bg="#0b1220")
-        header.pack(fill="x", pady=(0, 14))
-        ttk.Button(header, text="Kiểm tra cập nhật", command=self.check_for_updates).pack(side="right", anchor="ne")
-        ttk.Label(header, text="WiCam", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            header,
-            text="ANDROID CAMERA  →  USB / WI-FI  →  OBS / VIRTUAL CAMERA",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(2, 0))
+        def section(title: str) -> None:
+            label(body, title, ACCENT, 9).pack(fill="x", pady=(14, 4))
 
-        content = tk.Frame(outer, bg="#0b1220")
+        header = tk.Frame(self.root, bg=BG, padx=18, pady=10)
+        header.pack(fill="x")
+        label(header, "WiCam", TEXT, 20, bg=BG).pack(side="left")
+        ttk.Button(header, text="Kiểm tra cập nhật", command=self.check_for_updates).pack(side="right")
+        label(self.root, color=TEXT, textvariable=self.status_var, padx=18, pady=8, wraplength=1120).pack(side="bottom", fill="x")
+
+        content = tk.Frame(self.root, bg=BG, padx=14)
         content.pack(fill="both", expand=True)
-        left = tk.Frame(content, bg="#152235", width=340, padx=16, pady=14)
-        left.pack(side="left", fill="y", padx=(0, 12))
-        left.pack_propagate(False)
-        right = tk.Frame(content, bg="#05090f", highlightthickness=1, highlightbackground="#26384d")
-        right.pack(side="left", fill="both", expand=True)
+        side = tk.Frame(content, bg=CARD)
+        side.pack(side="left", fill="y", padx=(0, 12))
 
-        tk.Label(left, text="KẾT NỐI ĐIỆN THOẠI", bg="#152235", fg="#f4f7fb", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        tk.Label(left, text="PHƯƠNG THỨC KẾT NỐI", bg="#152235", fg="#a9bbce", font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(8, 3))
-        self.transport_combo = ttk.Combobox(
-            left, textvariable=self.transport_var,
-            values=["Tự động (USB ưu tiên)", "USB · ADB", "Wi-Fi"],
-            state="readonly",
-        )
-        self.transport_combo.pack(fill="x", pady=(0, 8))
+        # Connect buttons stay pinned; settings above scroll on small or scaled screens.
+        actions = tk.Frame(side, bg=CARD, padx=14, pady=10)
+        actions.pack(side="bottom", fill="x")
+        self.connect_button = ttk.Button(actions, text="Ghép đôi & kết nối", style="Accent.TButton", command=self.connect)
+        self.connect_button.pack(fill="x", pady=(0, 6))
+        self.stop_button = ttk.Button(actions, text="Ngắt kết nối", command=self.disconnect, state="disabled")
+        self.stop_button.pack(fill="x")
+
+        width = int(self.root.winfo_fpixels("3.6i"))
+        canvas = tk.Canvas(side, bg=CARD, width=width, highlightthickness=0)
+        bar = ttk.Scrollbar(side, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(canvas, bg=CARD, padx=14, pady=4)
+        canvas.create_window((0, 0), window=body, anchor="nw", width=width)
+        body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        def wheel(event: tk.Event) -> None:
+            if str(event.widget).startswith(str(side)) and body.winfo_height() > canvas.winfo_height():
+                canvas.yview_scroll(-1 if event.delta > 0 or event.num == 4 else 1, "units")
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_all(sequence, wheel)
+
+        section("1 · CHỌN ĐIỆN THOẠI")
+        self.transport_combo = ttk.Combobox(body, textvariable=self.transport_var, state="readonly",
+                                            values=["Tự động (USB ưu tiên)", "USB · ADB", "Wi-Fi"])
+        self.transport_combo.pack(fill="x", pady=(0, 6))
         self.transport_combo.bind("<<ComboboxSelected>>", self._on_transport_changed)
-        ttk.Button(left, text="⌕  Tìm điện thoại USB / Wi-Fi", command=self.discover_devices).pack(fill="x", pady=(0, 7))
-        self.device_combo = ttk.Combobox(left, textvariable=self.device_var, state="readonly")
-        self.device_combo.pack(fill="x", pady=(0, 12))
+        self.device_combo = ttk.Combobox(body, textvariable=self.device_var, state="readonly")
+        self.device_combo.pack(fill="x", pady=(0, 6))
         self.device_combo.bind("<<ComboboxSelected>>", self._on_device_selected)
+        ttk.Button(body, text="Tìm lại điện thoại", command=self.discover_devices).pack(fill="x")
+        if platform.system() == "Windows":
+            self.adb_button = ttk.Button(body, text="Tải ADB cho USB (từ Google)", command=self.install_adb)
+            self.adb_button.pack(fill="x", pady=(6, 0))
 
-        tk.Label(left, text="MÃ GHÉP ĐÔI  ·  6 CHỮ SỐ", bg="#152235", fg="#a9bbce", font=("Segoe UI", 8, "bold")).pack(anchor="w")
-        self.pairing_entry = ttk.Entry(left, textvariable=self.pairing_code_var, font=("Consolas", 18, "bold"), justify="center")
-        self.pairing_entry.configure(foreground="#135f55")
-        self.pairing_entry.pack(fill="x", pady=(6, 4))
-        ttk.Label(left, textvariable=self.pair_status_var, wraplength=300).pack(anchor="w", pady=(0, 5))
-        tk.Label(
-            left,
-            text="USB: bật Developer options → USB debugging và chấp nhận hộp thoại RSA trên điện thoại. Wi-Fi không cần ADB.",
-            bg="#152235", fg="#8299b2", justify="left", wraplength=300,
-            font=("Segoe UI", 8),
-        ).pack(anchor="w", pady=(0, 9))
+        section("2 · NHẬP PIN 6 SỐ TRÊN ĐIỆN THOẠI")
+        self.pairing_entry = ttk.Entry(body, textvariable=self.pairing_code_var, font=("Consolas", 20, "bold"), justify="center")
+        self.pairing_entry.pack(fill="x")
+        self.pairing_entry.bind("<Return>", lambda _e: self.connect())
+        wrap = width - 32
+        label(body, textvariable=self.pair_status_var, wraplength=wrap).pack(fill="x", pady=4)
+        label(body, "USB: bật USB debugging và bấm Cho phép trên điện thoại.", wraplength=wrap).pack(fill="x")
 
-        ttk.Separator(left).pack(fill="x", pady=7)
-        tk.Label(left, text="KẾT NỐI THỦ CÔNG (TÙY CHỌN)", bg="#152235", fg="#a9bbce", font=("Segoe UI", 8, "bold")).pack(anchor="w")
-        self.url_entry = ttk.Entry(left, textvariable=self.url_var)
-        self.url_entry.pack(fill="x", pady=(6, 12))
+        section("ÂM THANH")
+        self.audio_device_combo = ttk.Combobox(body, textvariable=self.audio_device_var, state="readonly")
+        self.audio_device_combo.pack(fill="x", pady=(0, 4))
+        self.audio_check = ttk.Checkbutton(body, text="Truyền mic điện thoại tới thiết bị này", variable=self.audio_var)
+        self.audio_check.pack(anchor="w")
 
-        tk.Label(left, text="PREVIEW PC", bg="#152235", fg="#a9bbce", font=("Segoe UI", 8, "bold")).pack(anchor="w")
-        settings_row = tk.Frame(left, bg="#152235")
-        settings_row.pack(fill="x", pady=(6, 10))
-        self.resolution_combo = ttk.Combobox(settings_row, textvariable=self.resolution_var, values=["640 x 360", "854 x 480", "960 x 540", "1280 x 720", "1920 x 1080"], state="readonly", width=13)
+        section("XEM TRƯỚC (độ phân giải · FPS)")
+        row = tk.Frame(body, bg=CARD)
+        row.pack(fill="x")
+        self.resolution_combo = ttk.Combobox(row, textvariable=self.resolution_var, state="readonly", width=12,
+                                             values=["640 x 360", "854 x 480", "960 x 540", "1280 x 720", "1920 x 1080"])
         self.resolution_combo.pack(side="left", fill="x", expand=True)
-        self.fps_combo = ttk.Combobox(settings_row, textvariable=self.fps_var, values=["5", "10", "15", "20", "24", "30"], state="readonly", width=6)
-        self.fps_combo.pack(side="left", padx=(7, 0))
+        self.fps_combo = ttk.Combobox(row, textvariable=self.fps_var, state="readonly", width=5,
+                                      values=["5", "10", "15", "20", "24", "30"])
+        self.fps_combo.pack(side="left", padx=(6, 0))
 
-        ttk.Label(left, text="ĐẦU RA MICROPHONE", wraplength=300).pack(anchor="w")
-        self.audio_device_combo = ttk.Combobox(left, textvariable=self.audio_device_var, state="readonly")
-        self.audio_device_combo.pack(fill="x", pady=(6, 6))
-        self.audio_check = ttk.Checkbutton(left, text="Truyền mic điện thoại tới thiết bị đã chọn", variable=self.audio_var)
-        self.audio_check.pack(anchor="w", pady=(0, 12))
+        section("OBS / THỦ CÔNG")
+        self.copy_url_button = ttk.Button(body, text="Sao chép URL cho OBS", command=self.copy_obs_url, state="disabled")
+        self.copy_url_button.pack(fill="x")
+        label(body, "Hoặc dán URL có token để kết nối:").pack(fill="x", pady=(8, 2))
+        self.url_entry = ttk.Entry(body, textvariable=self.url_var)
+        self.url_entry.pack(fill="x", pady=(0, 10))
 
-        self.connect_button = ttk.Button(left, text="Ghép đôi & kết nối", command=self.connect)
-        self.connect_button.pack(fill="x", pady=(2, 6))
-        self.stop_button = ttk.Button(left, text="Ngắt kết nối", command=self.disconnect, state="disabled")
-        self.stop_button.pack(fill="x", pady=3)
-        self.copy_url_button = ttk.Button(left, text="Sao chép URL OBS Browser Source", command=self.copy_obs_url, state="disabled")
-        self.copy_url_button.pack(fill="x", pady=3)
+        right = tk.Frame(content, bg="#000000")
+        right.pack(side="left", fill="both", expand=True)
+        tools = tk.Frame(right, bg=CARD, padx=8, pady=6)
+        tools.pack(side="top", fill="x")
+        ttk.Button(tools, text="Chụp ảnh (Ctrl+S)", command=self.save_snapshot).pack(side="left")
+        ttk.Button(tools, text="Xoay 90°", command=self.rotate_preview).pack(side="left", padx=6)
+        ttk.Checkbutton(tools, text="Lật gương", variable=self.mirror_var).pack(side="left")
+        ttk.Button(tools, text="Toàn màn hình (F11)", command=self.toggle_fullscreen).pack(side="right")
+        label(right, color=ACCENT, textvariable=self.metrics_var, padx=10, pady=7).pack(side="bottom", fill="x")
+        self.preview_label = tk.Label(right, text="CHƯA CÓ TÍN HIỆU", bg="#000000", fg=MUTED, font=("Segoe UI", 16, "bold"))
+        self.preview_label.pack(fill="both", expand=True)
+        self.preview_label.pack_propagate(False)
+        self.root.bind("<F11>", lambda _e: self.toggle_fullscreen())
+        self.root.bind("<Escape>", lambda _e: self.root.attributes("-fullscreen", False))
+        self.root.bind("<Control-s>", lambda _e: self.save_snapshot())
 
-        tk.Label(right, text="CAMERA PREVIEW", bg="#05090f", fg="#8397ad", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=14, pady=(12, 4))
-        self.preview_label = tk.Label(right, text="CHƯA CÓ TÍN HIỆU", bg="#05090f", fg="#8292a4", font=("Segoe UI", 16, "bold"))
-        self.preview_label.pack(fill="both", expand=True, padx=10, pady=8)
-        tk.Label(right, textvariable=self.metrics_var, bg="#101c2c", fg="#72dfbd", anchor="w", padx=12, pady=9, font=("Consolas", 10, "bold")).pack(fill="x", side="bottom")
+    def toggle_fullscreen(self) -> None:
+        self.root.attributes("-fullscreen", not self.root.attributes("-fullscreen"))
 
-        footer = tk.Frame(outer, bg="#0b1220")
-        footer.pack(fill="x", pady=(12, 0))
-        tk.Label(footer, textvariable=self.status_var, bg="#0b1220", fg="#c2cfdd", anchor="w", justify="left", wraplength=1080, font=("Segoe UI", 9)).pack(fill="x")
+    def rotate_preview(self) -> None:
+        self.rotation = (self.rotation + 90) % 360
+
+    def _transform(self, image: Image.Image) -> Image.Image:
+        if self.rotation:
+            image = image.rotate(-self.rotation, expand=True)
+        if self.mirror_var.get():
+            image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        return image
+
+    def save_snapshot(self) -> None:
+        jpeg = self.last_jpeg
+        if not (self.running and jpeg):
+            self.status_var.set("Chưa có hình để chụp.")
+            return
+        try:
+            folder = Path.home() / "Pictures" / "WiCam"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"wicam-{time.strftime('%Y%m%d-%H%M%S')}.jpg"
+            self._transform(Image.open(io.BytesIO(jpeg))).save(path, quality=95)
+            self.status_var.set(f"Đã lưu ảnh: {path}")
+        except OSError as error:
+            self.status_var.set(f"Không lưu được ảnh: {error}")
+
+    def install_adb(self) -> None:
+        if not messagebox.askyesno("Tải ADB", "Tải Android SDK Platform-Tools từ dl.google.com vào thư mục WiCam?\n"
+                                   "Tiếp tục nghĩa là bạn đồng ý với điều khoản Android SDK của Google."):
+            return
+        self.adb_button.configure(state="disabled")
+        self.status_var.set("Đang tải ADB...")
+
+        def worker() -> None:
+            try:
+                download_platform_tools()
+                self.messages.put(("adb_ready", "Đã cài ADB."))
+            except Exception as error:
+                self.messages.put(("adb_ready", f"Không tải được ADB: {error}"))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _load_settings(self) -> None:
+        try:
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            for name in ("transport", "resolution", "fps", "audio_device", "audio", "mirror"):
+                variable = getattr(self, f"{name}_var")
+                if name in data and (name != "audio_device" or data[name] in self.output_devices):
+                    variable.set(data[name])
+            self.rotation = int(data.get("rotation", 0)) % 360
+        except (OSError, ValueError, TypeError, AttributeError, tk.TclError):
+            pass
+
+    def _save_settings(self) -> None:
+        data = {name: getattr(self, f"{name}_var").get()
+                for name in ("transport", "resolution", "fps", "audio_device", "audio", "mirror")}
+        data["rotation"] = self.rotation
+        try:
+            SETTINGS_PATH.write_text(json.dumps(data), encoding="utf-8")
+        except OSError:
+            pass
 
     def _load_audio_devices(self) -> None:
         if sd is None:
@@ -231,8 +330,16 @@ class WiCamClient:
         mode = self.transport_var.get()
         self.device_var.set("Đang tìm thiết bị...")
         self.device_combo.configure(values=["Đang tìm thiết bị..."])
+        def run(selected: str) -> None:
+            try:
+                self._discover_worker(selected)
+            except Exception as error:
+                self.messages.put(("devices", {"items": {}, "mode": selected, "problems": [str(error)]}))
+            finally:
+                self._discovering = False
+
         threading.Thread(
-            target=self._discover_worker, args=(mode,), daemon=True,
+            target=run, args=(mode,), daemon=True,
             name="WiCam-device-discovery",
         ).start()
 
@@ -270,16 +377,26 @@ class WiCamClient:
                 sock.settimeout(0.25)
                 sock.bind(("", 0))
                 deadline = time.monotonic() + 2.5
+                targets = {"255.255.255.255"}
+                try:
+                    for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                        targets.add(entry[4][0].rsplit(".", 1)[0] + ".255")
+                except OSError:
+                    pass
                 next_send = 0.0
                 while time.monotonic() < deadline:
                     now = time.monotonic()
                     if now >= next_send:
-                        sock.sendto(DISCOVERY_REQUEST, ("255.255.255.255", DISCOVERY_PORT))
+                        for target in targets:
+                            try:
+                                sock.sendto(DISCOVERY_REQUEST, (target, DISCOVERY_PORT))
+                            except OSError:
+                                pass
                         next_send = now + 0.45
                     try:
                         payload, address = sock.recvfrom(4096)
                         data = json.loads(payload.decode("utf-8", errors="replace"))
-                        if data.get("app") == "WiCam" and data.get("base_url"):
+                        if isinstance(data, dict) and data.get("app") == "WiCam" and data.get("base_url"):
                             data.setdefault("ip", address[0])
                             label = f"Wi-Fi · {data.get('name') or address[0]}"
                             data["transport"] = "wifi"
@@ -299,7 +416,6 @@ class WiCamClient:
 
         for label, item in pending_usb:
             found[label] = item
-        self._discovering = False
         self.messages.put(("devices", {"items": found, "mode": mode, "problems": problems}))
 
     def _on_device_selected(self, _event: object = None) -> None:
@@ -432,14 +548,14 @@ class WiCamClient:
             health_url = base_url.rstrip("/") + "/health"
             health_request = urllib.request.Request(
                 health_url,
-                headers={"User-Agent": "WiCam-Windows/1.2.1", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.4.0", "Cache-Control": "no-store"},
             )
             health: Optional[dict[str, Any]] = None
             health_last_error = "chưa có phản hồi"
             health_deadline = time.monotonic() + 8.0
             while time.monotonic() < health_deadline and not self.closing.is_set():
                 try:
-                    with urllib.request.urlopen(health_request, timeout=1.5) as health_response:
+                    with DIRECT.open(health_request, timeout=1.5) as health_response:
                         candidate = json.loads(health_response.read(2048).decode("utf-8"))
                     if candidate.get("app") == "WiCam" and candidate.get("ready") is True:
                         health = candidate
@@ -463,9 +579,9 @@ class WiCamClient:
 
             request = urllib.request.Request(
                 pair_url,
-                headers={"User-Agent": "WiCam-Windows/1.2.1", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.4.0", "Cache-Control": "no-store"},
             )
-            with urllib.request.urlopen(request, timeout=6) as response:
+            with DIRECT.open(request, timeout=6) as response:
                 payload = json.loads(response.read(8192).decode("utf-8"))
             endpoints = parse_pair_response(payload, base_url)
             if payload.get("paired") is not True:
@@ -596,6 +712,7 @@ class WiCamClient:
 
                     while not stop_event.is_set():
                         jpeg = reader.read_jpeg()
+                        self.last_jpeg = jpeg
                         retry_delay = 0.75
                         now = time.monotonic()
                         metric_frames += 1
@@ -627,6 +744,12 @@ class WiCamClient:
                 except Exception as error:
                     if stop_event.is_set():
                         break
+                    if isinstance(error, urllib.error.HTTPError) and error.code == 401:
+                        self.messages.put(("error", "Phiên ghép đôi đã hết hạn (app điện thoại khởi động lại). Hãy ghép đôi lại."))
+                        break
+                    forward = self.active_adb_forward
+                    if forward is not None:
+                        self.adb_manager.restore_forward(forward)
                     self.messages.put((
                         "status",
                         f"Mất luồng video ({error}). Đang tự kết nối lại sau {retry_delay:.1f}s…",
@@ -663,8 +786,8 @@ class WiCamClient:
         while not stop_event.is_set():
             response = None
             try:
-                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.2.1"})
-                response = urllib.request.urlopen(request, timeout=3)
+                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.4.0"})
+                response = DIRECT.open(request, timeout=3)
                 with self.audio_response_lock:
                     self.audio_response = response
 
@@ -758,17 +881,28 @@ class WiCamClient:
 
     def _poll_queues(self) -> None:
         try:
+            self._process_queues()
+        except Exception as error:
+            self.status_var.set(f"Lỗi giao diện: {error}")
+        finally:
+            self.root.after(33, self._poll_queues)
+
+    def _process_queues(self) -> None:
+        try:
             while True:
                 kind, message = self.messages.get_nowait()
                 if kind == "update":
                     info = message
                     if info.available:
                         if messagebox.askyesno("WiCam Update", f"Có phiên bản {info.latest_version}. Mở trang tải chính thức?"):
-                            import webbrowser
                             webbrowser.open(info.release_url)
                         self.status_var.set(f"Có bản cập nhật: {info.latest_version}")
                     else:
                         self.status_var.set("WiCam đang ở phiên bản mới nhất.")
+                elif kind == "adb_ready":
+                    self.status_var.set(str(message))
+                    self.adb_button.configure(state="normal")
+                    self.discover_devices()
                 elif kind == "update_error":
                     self.status_var.set(f"Không kiểm tra được cập nhật: {message}")
                 elif kind == "status":
@@ -855,15 +989,15 @@ class WiCamClient:
         except queue.Empty:
             pass
         if frame is not None:
-            image = Image.fromarray(frame)
+            image = self._transform(Image.fromarray(frame))
             max_width = max(320, self.preview_label.winfo_width() - 24)
             max_height = max(220, self.preview_label.winfo_height() - 24)
             image.thumbnail((max_width, max_height), Image.Resampling.BILINEAR)
             self.photo = ImageTk.PhotoImage(image)
             self.preview_label.configure(image=self.photo, text="")
-        self.root.after(33, self._poll_queues)
 
     def close(self) -> None:
+        self._save_settings()
         with self.lifecycle_lock:
             self.closing.set()
             self.stop_event.set()
@@ -877,6 +1011,12 @@ class WiCamClient:
 
 
 def main() -> None:
+    if platform.system() == "Windows":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp text on scaled displays
+        except (AttributeError, OSError):
+            pass
     root = tk.Tk()
     WiCamClient(root)
     root.mainloop()

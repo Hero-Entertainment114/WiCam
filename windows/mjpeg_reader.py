@@ -21,6 +21,8 @@ class MjpegStreamError(RuntimeError):
 _CONTENT_LENGTH = re.compile(r"^content-length\s*:\s*(\d+)\s*$", re.IGNORECASE)
 _BOUNDARY = re.compile(r"boundary\s*=\s*(?:\"([^\"]+)\"|([^;\s]+))", re.IGNORECASE)
 _MAX_FRAME_BYTES = 16 * 1024 * 1024
+# Phone traffic (LAN / adb loopback) must never go through a system proxy.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class MjpegStreamReader:
@@ -28,12 +30,12 @@ class MjpegStreamReader:
         request = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "WiCam-Windows/1.2.1",
+                "User-Agent": "WiCam-Windows/1.4.0",
                 "Accept": "multipart/x-mixed-replace",
                 "Cache-Control": "no-cache",
             },
         )
-        self._response = urllib.request.urlopen(request, timeout=timeout)
+        self._response = _DIRECT.open(request, timeout=timeout)
         self._closed = False
         content_type = self._response.headers.get("Content-Type", "")
         try:
