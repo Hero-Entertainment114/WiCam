@@ -48,6 +48,10 @@ class SenderState:
         self.audio_sequence = 0
         self.audio_rate = 48000
         self.audio_active = False
+        # role swap: the viewer polls /session, then offers itself as the new sender via /switch
+        self.last_poll = 0.0
+        self.swap_requested = False
+        self.on_switch = None
         self.new_pin()
 
     def new_pin(self) -> None:
@@ -95,6 +99,16 @@ def safe_host(header: str) -> bool:
         return False
 
 
+def switch_target(query: dict, client_ip: str) -> tuple[str, str, str]:
+    """(base_url, token, certificate SHA-256) of the peer that now sends. Only the caller or loopback."""
+    token, fingerprint = query["peer"][0], query["fp"][0].lower()
+    port = int(query["port"][0])
+    host = "127.0.0.1" if query.get("host", [""])[0] == "127.0.0.1" else client_ip
+    if not (token.isalnum() and len(fingerprint) == 64 and 0 < port < 65536):
+        raise ValueError("bad switch request")
+    return f"https://{host}:{port}", token, fingerprint
+
+
 def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0", context=None) -> ThreadingHTTPServer:
     scheme = "https" if context else "http"  # plain HTTP is only for the loopback OBS relay
     class Handler(BaseHTTPRequestHandler):
@@ -135,6 +149,22 @@ def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0", con
                 self.reply(200, "text/html; charset=utf-8", PAIR_PAGE.encode())
             elif not hmac.compare_digest(token.encode(), state.token.encode()):
                 self.reply(401)
+            elif url.path == "/session":
+                state.last_poll = time.monotonic()
+                self.reply(200, "application/json", json.dumps({"swap": state.swap_requested}).encode())
+                state.swap_requested = False
+            elif url.path == "/switch":
+                try:
+                    peer = switch_target(query, self.client_address[0])
+                except (KeyError, ValueError):
+                    self.reply(400)
+                    return
+                if state.on_switch is None:
+                    self.reply(409)
+                    return
+                state.swap_requested = False
+                self.reply(200)
+                state.on_switch(peer)
             elif url.path == "/":
                 page = ('<!doctype html><meta name="viewport" content="width=device-width">'
                         '<body style="margin:0;background:#000">'
@@ -193,6 +223,12 @@ def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0", con
                 super().finish_request(request, client_address)
                 return
             request.settimeout(10)  # handshake runs in the client thread, never in accept()
+            if request.recv(1, socket.MSG_PEEK) != b"\x16":  # browser typed http://
+                request.recv(4096)
+                target = f"https://{request.getsockname()[0]}:{request.getsockname()[1]}/"
+                request.sendall(f"HTTP/1.1 301 Moved Permanently\r\nLocation: {target}\r\n"
+                                "Content-Length: 0\r\nConnection: close\r\n\r\n".encode())
+                return
             with context.wrap_socket(request, server_side=True) as secured:
                 super().finish_request(secured, client_address)
 
@@ -213,6 +249,32 @@ def local_ip() -> str:
             return "127.0.0.1"
 
 
+def all_ips() -> list[str]:
+    found = [local_ip()]
+    try:
+        found += [entry[4][0] for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+    except OSError:
+        pass
+    return [ip for ip in dict.fromkeys(found) if not ip.startswith("127.")] or ["127.0.0.1"]
+
+
+def open_firewall() -> None:
+    """Windows: allow other devices on this network to reach the sender (asks for administrator)."""
+    import ctypes
+    netsh = []
+    for program in {sys.executable, getattr(sys, "_base_executable", sys.executable)}:
+        for exe in (program, program.replace("python.exe", "pythonw.exe")):
+            # an earlier "Cancel" on the firewall prompt leaves a block rule that overrides allow rules
+            netsh.append(f'netsh advfirewall firewall delete rule name=all dir=in program="{exe}"')
+    netsh.append('netsh advfirewall firewall delete rule name="WiCam"')
+    for protocol, port in (("TCP", PORT), ("UDP", DISCOVERY_PORT)):
+        netsh.append(f'netsh advfirewall firewall add rule name="WiCam" dir=in action=allow '
+                     f'protocol={protocol} localport={port} remoteip=localsubnet profile=any')
+    result = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", "/c " + " & ".join(netsh), None, 0)
+    if result <= 32:
+        raise RuntimeError("Chưa được cấp quyền quản trị.")
+
+
 def discovery(state: SenderState) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -225,7 +287,9 @@ def discovery(state: SenderState) -> None:
             try:
                 data, address = sock.recvfrom(256)
                 if data.strip() == b"WICAM_DISCOVER_V1":
-                    ip = local_ip()
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                        probe.connect(address)
+                        ip = probe.getsockname()[0]  # the address that reaches this viewer
                     sock.sendto(json.dumps({
                         "app": "WiCam", "name": f"WiCam · {platform.node()}", "ip": ip,
                         "port": PORT, "base_url": f"https://{ip}:{PORT}", "pairing_required": True,

@@ -42,6 +42,11 @@ object Tls {
     fun codeFor(der: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(der).take(8)
         .joinToString("") { "%02X".format(it) }.chunked(4).joinToString("-")
 
+    fun fingerprint(der: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it) }
+
+    val ownFingerprint: String get() = fingerprint(keyStore.getCertificate(ALIAS).encoded)
+
     fun wrap(client: Socket): SSLSocket =
         (server.socketFactory.createSocket(client, null, client.port, true) as SSLSocket)
             .apply { useClientMode = false }

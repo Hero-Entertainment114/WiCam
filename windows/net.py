@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import http.client
 import ipaddress
 import os
 import ssl
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 _opener: Optional[urllib.request.OpenerDirector] = None
+pinned: bytes = b""
 
 
 def code_for(der: bytes) -> str:
@@ -27,12 +29,24 @@ def fetch_cert(url: str, timeout: float = 6.0) -> bytes:
 
 def pin(der: bytes) -> None:
     """From now on only this exact certificate is accepted. No proxy is ever used."""
-    global _opener
+    global _opener, pinned
+    pinned = der
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
-    context.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(der))
-    _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                          urllib.request.HTTPSHandler(context=context))
+    context.verify_mode = ssl.CERT_NONE  # replaced by the exact comparison below
+
+    class Pinned(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            super().connect()
+            if self.sock.getpeercert(binary_form=True) != der:  # checked before any request is sent
+                self.close()
+                raise ssl.SSLError("Chứng chỉ của thiết bị đã thay đổi. Hãy ghép đôi lại.")
+
+    class Handler(urllib.request.HTTPSHandler):
+        def https_open(self, request):
+            return self.do_open(Pinned, request, context=context)
+
+    _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Handler())
 
 
 def open(request: Any, timeout: float) -> Any:  # noqa: A001

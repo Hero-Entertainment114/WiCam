@@ -1,6 +1,8 @@
+import http.client
 import json
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -58,3 +60,36 @@ def test_send_and_receive_end_to_end(tmp_path) -> None:
 def test_rejects_foreign_host_names() -> None:
     assert safe_host("192.168.1.5:8765") and safe_host("localhost:1")
     assert not safe_host("evil.example:8765")
+
+
+def test_plain_http_is_redirected_to_https(tmp_path) -> None:
+    server = make_server(SenderState(), port=0, host="127.0.0.1", context=net.server_context(tmp_path)[0])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=3)
+        connection.request("GET", "/")
+        response = connection.getresponse()
+        assert response.status == 301 and response.getheader("Location").startswith("https://127.0.0.1:")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_role_swap_requests() -> None:
+    state, offers = SenderState(), []
+    state.on_switch = offers.append
+    server = make_server(state, port=0, host="127.0.0.1")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        state.swap_requested = True
+        assert json.load(urllib.request.urlopen(f"{base}/session?token={state.token}", timeout=3))["swap"]
+        query = f"peer=abc123&port=8765&fp={'a' * 64}"
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(f"{base}/switch?token=bad&{query}", timeout=3)
+        urllib.request.urlopen(f"{base}/switch?token={state.token}&{query}", timeout=3).close()
+        time.sleep(0.1)
+        assert offers == [("https://127.0.0.1:8765", "abc123", "a" * 64)] and not state.swap_requested
+    finally:
+        server.shutdown()
+        server.server_close()

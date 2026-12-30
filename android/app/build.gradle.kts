@@ -13,8 +13,8 @@ android {
         applicationId = "com.plamezz.wicam"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.6.0"
+        versionCode = 11
+        versionName = "1.6.3"
         val repo = System.getenv("GITHUB_REPOSITORY") ?: "Hero-Entertainment114/WiCam"
         buildConfigField("String", "UPDATE_REPO", "\"$repo\"")
     }
@@ -32,7 +32,13 @@ android {
         }
     }
     buildTypes {
-        release { signingConfig = signingConfigs.findByName("release") }
+        release {
+            signingConfig = signingConfigs.findByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        }
     }
 
     compileOptions {

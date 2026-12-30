@@ -67,6 +67,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var zoomBar: SeekBar
     private lateinit var updater: Updater
     private lateinit var receiver: ReceiverView
+    private var switchToReceive: (Swap.Offer?) -> Unit = {}
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
@@ -213,6 +214,10 @@ class MainActivity : ComponentActivity() {
         pairing.addView(tile("Sao chép URL cho OBS") { copyUrl() }, spaced(8))
         root.addView(pairing, spaced(12))
 
+        root.addView(tile("⇄ Đảo chiều (chuyển sang nhận)") {
+            if (System.currentTimeMillis() - Swap.lastPoll > 4000) toast("Chưa có máy WiCam nào đang nhận.")
+            else Swap.requested = true
+        }, spaced(12))
         root.addView(tile("Kiểm tra cập nhật · v${BuildConfig.VERSION_NAME}") { updater.check(manual = true) }, spaced(12))
         receiver = ReceiverView(this).apply { visibility = View.GONE }
         fun select(receiving: Boolean) {
@@ -223,7 +228,35 @@ class MainActivity : ComponentActivity() {
         page.addView(pair(tile("Gửi") { select(false) }, tile("Nhận") { select(true) }))
         page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         page.addView(receiver, LinearLayout.LayoutParams(-1, 0, 1f))
+        receiver.onSwap = { from ->
+            select(false)
+            ensurePermissionsAndStart()
+            handOverWhenLive(from, 20)
+        }
+        switchToReceive = { offer ->
+            select(true)
+            streamingService?.stopStreamingNow()
+            offer?.let { receiver.attach(it) }
+        }
         setContentView(page)
+    }
+
+    private fun handOverWhenLive(to: ReceiverView.Peer, tries: Int) {
+        val service = streamingService
+        if (service != null && service.isStreaming) {
+            kotlin.concurrent.thread {
+                Thread.sleep(500) // let the server socket open
+                if (!receiver.handOver(to, service.sessionToken)) {
+                    runOnUiThread {
+                        toast("Máy kia chưa sẵn sàng đảo chiều. Hãy mở WiCam trên máy đó và thử lại.")
+                        service.stopStreamingNow()
+                        switchToReceive(null)
+                        receiver.resume(to)
+                    }
+                }
+            }
+        } else if (tries > 0) uiHandler.postDelayed({ handOverWhenLive(to, tries - 1) }, 500)
+        else toast("Chưa bật được camera để đảo chiều.")
     }
 
     private fun chooseQuality() {
@@ -485,6 +518,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        Swap.listener = { switchToReceive(it) }
+        val offer = Swap.pending
+        Swap.pending = null
+        if (offer != null) uiHandler.post { switchToReceive(offer) } else receiver.unpause()
         val intent = Intent(this, StreamingService::class.java)
         if (!isBound && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             isBound = bindService(intent, connection, Context.BIND_AUTO_CREATE)
@@ -493,6 +530,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        updater.resumePending()
         uiHandler.removeCallbacks(statsRunnable)
         uiHandler.post(statsRunnable)
         if (::previewView.isInitialized) {
@@ -505,7 +543,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         uiHandler.removeCallbacks(statsRunnable)
-        receiver.stop()
+        Swap.listener = null
+        Swap.requested = false
+        receiver.pause()
         streamingService?.setPreviewSurfaceProvider(null)
         if (isBound) {
             unbindService(connection)

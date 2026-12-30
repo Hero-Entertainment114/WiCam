@@ -83,6 +83,7 @@ class StreamingService : LifecycleService() {
     private val frameNumber = AtomicLong(0)
     private val audioNumber = AtomicLong(0)
     private val accessToken = UUID.randomUUID().toString().replace("-", "").take(24)
+    val sessionToken: String get() = accessToken
     private val audioHistory = ArrayDeque<AudioPacket>()
     private val audioHistoryLock = Any()
     private val secureRandom = SecureRandom()
@@ -202,7 +203,7 @@ class StreamingService : LifecycleService() {
         // and ADB maps that ephemeral host port to the phone's SERVER_PORT.
         // For Wi-Fi, accept only the phone's own current IPv4 address/port.
         val isLoopback = host == "127.0.0.1" || host.equals("localhost", ignoreCase = true)
-        val localIps = setOfNotNull(findLocalIpv4(), currentIp)
+        val localIps = localIpv4List().toSet()
         if (isLoopback) return "https://$host:$port"
         if (host !in localIps || port != SERVER_PORT) return null
         currentIp = host
@@ -241,6 +242,7 @@ class StreamingService : LifecycleService() {
         useFrontCamera = intent?.getBooleanExtra(EXTRA_FRONT_CAMERA, false) ?: useFrontCamera
         try {
             createNotificationChannel()
+            Swap.background = { announceSwap() }
             updateForegroundType(hasAudioPermission())
             acquireCpuWakeLock()
             acquireWifiLock()
@@ -755,6 +757,23 @@ class StreamingService : LifecycleService() {
         }
     }
 
+    /** A screen is needed to show the other device's video: stop sending and ask to be opened. */
+    private fun announceSwap() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("wicam_swap", "Đảo chiều", NotificationManager.IMPORTANCE_HIGH))
+        val open = PendingIntent.getActivity(this, 7,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        manager.notify(7, NotificationCompat.Builder(this, "wicam_swap")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("Máy kia đã chuyển sang gửi")
+            .setContentText("Chạm để mở WiCam và xem hình")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build())
+        stopStreamingNow()
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java)
@@ -806,7 +825,8 @@ class StreamingService : LifecycleService() {
                         socket.receive(packet)
                         val message = String(packet.data, packet.offset, packet.length, Charsets.UTF_8).trim()
                         if (message == "WICAM_DISCOVER_V1") {
-                            val ip = findLocalIpv4() ?: currentIp ?: continue
+                            val ip = (try { DatagramSocket().use { it.connect(packet.address, packet.port); it.localAddress.hostAddress } }
+                                catch (_: Exception) { null }) ?: findLocalIpv4() ?: currentIp ?: continue
                             currentIp = ip
                             val payload = JSONObject()
                                 .put("app", "WiCam")
@@ -832,19 +852,20 @@ class StreamingService : LifecycleService() {
         }
     }
 
-    private fun findLocalIpv4(): String? {
-        return try {
-            Collections.list(NetworkInterface.getNetworkInterfaces())
-                .filter { it.isUp && !it.isLoopback }
-                .sortedByDescending { it.name.startsWith("wlan", ignoreCase = true) }
-                .asSequence()
-                .flatMap { Collections.list(it.inetAddresses).asSequence() }
-                .filterIsInstance<Inet4Address>()
-                .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
-                ?.hostAddress
-        } catch (_: Exception) {
-            null
-        }
+    private fun findLocalIpv4(): String? = localIpv4List().firstOrNull()
+
+    /** Wi-Fi, hotspot and tethering adapters first; mobile data and VPN last. */
+    private fun localIpv4List(): List<String> = try {
+        val lan = listOf("wlan", "swlan", "ap", "rndis", "usb", "eth")
+        Collections.list(NetworkInterface.getNetworkInterfaces())
+            .filter { it.isUp && !it.isLoopback }
+            .sortedBy { nic -> lan.indexOfFirst { nic.name.startsWith(it) }.let { if (it < 0) lan.size else it } }
+            .flatMap { Collections.list(it.inetAddresses) }
+            .filterIsInstance<Inet4Address>()
+            .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+            .mapNotNull { it.hostAddress }
+    } catch (_: Exception) {
+        emptyList()
     }
 
     private fun stopInfrastructure() {
@@ -857,6 +878,7 @@ class StreamingService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        Swap.background = null
         stopStreamingNow()
         cameraExecutor.shutdown()
         super.onDestroy()
@@ -890,7 +912,7 @@ private class MjpegServer(
     private val activeVideoClients = java.util.concurrent.atomic.AtomicInteger(0)
     val hasVideoClients: Boolean get() = activeVideoClients.get() > 0
     private val clients = java.util.concurrent.ConcurrentHashMap.newKeySet<java.net.Socket>()
-    private val maxClients = 4
+    private val maxClients = 16  // browsers open spare connections
 
     fun start() {
         if (running) return
@@ -939,6 +961,31 @@ private class MjpegServer(
         clients.clear()
     }
 
+    private fun redirectPlainHttp(client: java.net.Socket): Boolean = try {
+        android.os.ParcelFileDescriptor.fromSocket(client).use { handle ->
+            val wait = android.system.StructPollfd().apply {
+                fd = handle.fileDescriptor
+                events = android.system.OsConstants.POLLIN.toShort()
+            }
+            val first = ByteArray(1)
+            val msgPeek = 2 // Linux MSG_PEEK: look without consuming
+            if (android.system.Os.poll(arrayOf(wait), 10_000) <= 0 ||
+                android.system.Os.recvfrom(handle.fileDescriptor, first, 0, 1, msgPeek, null) != 1 ||
+                first[0] == 0x16.toByte()) false
+            else {
+                client.getInputStream().read(ByteArray(4096))
+                val target = "https://${client.localAddress.hostAddress}:$port/"
+                client.getOutputStream().write(("HTTP/1.1 301 Moved Permanently\r\nLocation: $target\r\n" +
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                client.close()
+                true
+            }
+        }
+    } catch (error: Exception) {
+        Log.w("WiCam", "Không đọc được yêu cầu", error)
+        false
+    }
+
     private fun handleClient(client: java.net.Socket) {
         var countedVideoClient = false
         try {
@@ -947,6 +994,7 @@ private class MjpegServer(
             client.keepAlive = true
             client.sendBufferSize = 64 * 1024
         } catch (_: Exception) {}
+        if (redirectPlainHttp(client)) return
         val secured = try { Tls.wrap(client) } catch (error: Exception) {
             Log.w("WiCam", "TLS không khởi tạo được", error)
             try { client.close() } catch (_: Exception) {}
@@ -1017,6 +1065,23 @@ private class MjpegServer(
                 if (!MessageDigest.isEqual(token.toByteArray(), suppliedToken.toByteArray())) {
                     val out = socket.getOutputStream()
                     out.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+
+                if (path == "/session" || path == "/switch") {
+                    var status = "200 OK"
+                    var body = ""
+                    if (path == "/session") {
+                        Swap.lastPoll = System.currentTimeMillis()
+                        body = "{\"swap\":${Swap.requested}}"
+                        Swap.requested = false
+                    } else {
+                        val values = query.split('&').associate { it.substringBefore('=') to it.substringAfter('=') }
+                        if (!Swap.offer(values, client.inetAddress.hostAddress ?: "")) status = "409 Conflict"
+                    }
+                    val out = socket.getOutputStream()
+                    out.write("HTTP/1.1 $status\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray(Charsets.US_ASCII))
                     out.flush()
                     return
                 }

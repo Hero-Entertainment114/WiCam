@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
+import ssl
 import platform
 import queue
 import re
@@ -142,7 +144,9 @@ class WiCamClient:
         tabs = ttk.Notebook(self.root)
         tabs.pack(fill="both", expand=True, padx=8)
         content = tk.Frame(tabs, bg=BG, padx=6, pady=8)
-        self.send_panel = SendPanel(tabs)
+        self.tabs, self.receive_tab = tabs, content
+        self.usb_serial = ""
+        self.send_panel = SendPanel(tabs, self.become_receiver)
         tabs.add(content, text="Nhận")
         tabs.add(self.send_panel, text="Gửi")
         side = tk.Frame(content, bg=CARD)
@@ -155,6 +159,7 @@ class WiCamClient:
         self.connect_button.pack(fill="x", pady=(0, 6))
         self.stop_button = ttk.Button(actions, text="Ngắt kết nối", command=self.disconnect, state="disabled")
         self.stop_button.pack(fill="x")
+        ttk.Button(actions, text="⇄ Đảo chiều (chuyển sang gửi)", command=self.become_sender).pack(fill="x", pady=(6, 0))
 
         width = int(self.root.winfo_fpixels("3.6i"))
         canvas = tk.Canvas(side, bg=CARD, width=width, highlightthickness=0)
@@ -211,9 +216,9 @@ class WiCamClient:
         self.fps_combo.pack(side="left", padx=(6, 0))
 
         section("OBS / THỦ CÔNG")
-        self.copy_url_button = ttk.Button(body, text="Sao chép URL cho OBS", command=self.copy_obs_url, state="disabled")
+        self.copy_url_button = ttk.Button(body, text="Sao chép URL OBS (chỉ máy này)", command=self.copy_obs_url, state="disabled")
         self.copy_url_button.pack(fill="x")
-        label(body, "Hoặc dán URL có token để kết nối:").pack(fill="x", pady=(8, 2))
+        label(body, "Không tìm thấy? Nhập IP máy phát + PIN:").pack(fill="x", pady=(8, 2))
         self.url_entry = ttk.Entry(body, textvariable=self.url_var)
         self.url_entry.pack(fill="x", pady=(0, 10))
 
@@ -500,6 +505,10 @@ class WiCamClient:
         code_text = self.pairing_code_var.get().strip()
         if code_text:
             device = self.selected_device
+            typed = self.url_var.get().strip()
+            address = re.fullmatch(r"(?:https?://)?((?:\d{1,3}\.){3}\d{1,3})(?::8765)?/?", typed)
+            if address:  # typed IP wins over discovery
+                device = {"transport": "wifi", "base_url": f"https://{address[1]}:8765", "name": address[1]}
             if not device:
                 messagebox.showerror("Chưa chọn điện thoại", "Hãy tìm và chọn điện thoại USB hoặc Wi-Fi trước khi nhập PIN.")
                 return
@@ -584,7 +593,7 @@ class WiCamClient:
             health_url = base_url.rstrip("/") + "/health"
             health_request = urllib.request.Request(
                 health_url,
-                headers={"User-Agent": "WiCam-Windows/1.6.0", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.6.3", "Cache-Control": "no-store"},
             )
             health: Optional[dict[str, Any]] = None
             health_last_error = "chưa có phản hồi"
@@ -615,7 +624,7 @@ class WiCamClient:
 
             request = urllib.request.Request(
                 pair_url,
-                headers={"User-Agent": "WiCam-Windows/1.6.0", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.6.3", "Cache-Control": "no-store"},
             )
             with net.open(request, timeout=6) as response:
                 payload = json.loads(response.read(8192).decode("utf-8"))
@@ -687,6 +696,11 @@ class WiCamClient:
             name="WiCam-video",
         )
         self.worker.start()
+        parts = urllib.parse.urlsplit(video_url)
+        self.peer = (f"https://{parts.netloc}", urllib.parse.parse_qs(parts.query)["token"][0])
+        if self.active_adb_forward is not None:
+            self.usb_serial = self.active_adb_forward.serial
+        threading.Thread(target=self._session_worker, args=(*self.peer, video_stop_event), daemon=True).start()
         if audio_device is not None and self.audio_var.get():
             self.audio_worker = threading.Thread(
                 target=self._audio_worker,
@@ -695,6 +709,62 @@ class WiCamClient:
                 name="WiCam-audio",
             )
             self.audio_worker.start()
+
+    def _session_worker(self, base: str, token: str, stop_event: threading.Event) -> None:
+        """Notice when the sending device asks to swap roles."""
+        while not stop_event.wait(1.0):
+            try:
+                with net.open(f"{base}/session?token={token}", timeout=3) as response:
+                    if json.loads(response.read(256)).get("swap"):
+                        self.messages.put(("swap", stop_event))
+            except (OSError, ValueError, RuntimeError):
+                pass
+
+    def become_sender(self) -> None:
+        if not self.running:
+            self.status_var.set("Hãy kết nối trước, rồi mới đảo chiều được.")
+            return
+        base, token = self.peer
+        self.send_panel.stop()
+        self.tabs.select(self.send_panel)
+        self.send_panel.toggle()
+        sender = self.send_panel.sender
+        if sender is None:  # camera failed: keep receiving
+            return
+        query = {"token": token, "peer": sender.state.token, "port": sender.server.server_address[1],
+                 "fp": hashlib.sha256(ssl.PEM_cert_to_DER_cert(
+                     (Path.home() / ".wicam-tls" / "cert.pem").read_text())).hexdigest()}
+        try:
+            if base.startswith("https://127.0.0.1:") and self.usb_serial:
+                self.adb_manager.reverse(self.usb_serial, 8767, 8765)
+                query.update(host="127.0.0.1", port=8767)
+            net.open(f"{base}/switch?{urllib.parse.urlencode(query)}", timeout=5).close()
+        except (OSError, RuntimeError, AdbError) as error:
+            self.send_panel.stop()
+            self.tabs.select(self.receive_tab)
+            self.status_var.set(f"Không đảo chiều được (máy kia cần mở WiCam): {error}")
+            return
+        self.disconnect()
+
+    def become_receiver(self, peer: tuple[str, str, str]) -> None:
+        """The former viewer now sends; connect to it without a new PIN."""
+        base, token, fingerprint = peer
+        self.send_panel.stop()
+        self.tabs.select(self.receive_tab)
+        try:
+            if base.startswith("https://127.0.0.1:") and self.usb_serial:
+                self.active_adb_forward = self.adb_manager.create_wicam_forward(self.usb_serial)
+                base = self.active_adb_forward.base_url
+            certificate = net.fetch_cert(base)
+            if hashlib.sha256(certificate).hexdigest() != fingerprint:
+                raise RuntimeError("Chứng chỉ không khớp.")
+            net.pin(certificate)
+            width, height = (int(v) for v in self.resolution_var.get().split("x"))
+            device = self.output_devices.get(self.audio_device_var.get()) if self.audio_var.get() else None
+            urls = [f"{base}/{path}?token={token}" for path in ("video", "audio", "")]
+            self._start_streams(*urls, width, height, int(self.fps_var.get()), device)
+        except Exception as error:
+            self.status_var.set(f"Không chuyển sang nhận được: {error}")
 
     def disconnect(self) -> None:
         self.stop_event.set()
@@ -823,7 +893,7 @@ class WiCamClient:
         while not stop_event.is_set():
             response = None
             try:
-                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.6.0"})
+                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.6.3"})
                 response = net.open(request, timeout=3)
                 with self.audio_response_lock:
                     self.audio_response = response
@@ -936,6 +1006,9 @@ class WiCamClient:
                         self.status_var.set(f"Có bản cập nhật: {info.latest_version}")
                     else:
                         self.status_var.set("WiCam đang ở phiên bản mới nhất.")
+                elif kind == "swap":
+                    if message is self.stop_event and self.running:
+                        self.become_sender()
                 elif kind == "confirm":
                     code, answer = message
                     answer.put(self._confirm_code(code))

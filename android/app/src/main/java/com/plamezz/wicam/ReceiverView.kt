@@ -44,6 +44,11 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
     @Volatile private var audioConnection: HttpURLConnection? = null
     @Volatile private var tls: SSLContext? = null
 
+    /** The device we are receiving from. */
+    class Peer(val base: String, val token: String, val tls: SSLContext)
+    var onSwap: (Peer) -> Unit = {}
+    @Volatile private var peer: Peer? = null
+
     init {
         val root = this
         orientation = VERTICAL
@@ -62,6 +67,9 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
         button("Tự tìm máy phát") { find() }
         pin = field("PIN 6 số", InputType.TYPE_CLASS_NUMBER)
         button("Kết nối / Ngắt") { if (connection == null) connect() else stop() }
+        button("⇄ Đảo chiều (chuyển sang gửi)") {
+            peer?.let { onSwap(it) } ?: run { status.text = "Hãy kết nối trước." }
+        }
         status = TextView(activity).apply {
             setTextColor(0xFF6EE7C0.toInt()); gravity = Gravity.CENTER
             root.addView(this)
@@ -158,27 +166,95 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
                 }
                 val video = JSONObject(pair.inputStream.bufferedReader().use { it.readText() }).getString("video_url")
                 require(video.startsWith("https://$host:8765/"))
-                thread { playAudio(video.replace("/video?", "/audio?"), id) }
-                while (id == session) {
-                    try {
-                        val stream = open(video)
-                        connection = stream
-                        if (stream.responseCode == 401) {
-                            show(id, "Phiên đã hết hạn. Ghép đôi lại.")
-                            break
-                        }
-                        show(id, "Đang nhận từ $host")
-                        DataInputStream(BufferedInputStream(stream.inputStream)).use { read(it, id) }
-                    } catch (_: Exception) {
-                        show(id, "Mất kết nối, đang thử lại...")
-                    }
-                    if (id == session) Thread.sleep(1500)
+                activity.runOnUiThread {
+                    if (id == session) start(Peer("https://$host:8765", video.substringAfter("token="), checkNotNull(tls)), id)
                 }
             } catch (_: Exception) {
                 show(id, "Không kết nối được. Kiểm tra cùng Wi-Fi và địa chỉ.")
             }
-            if (id == session) connection = null
         }
+    }
+
+    /** Connect to a device that just handed the sending role to us: no new PIN needed. */
+    fun attach(offer: Swap.Offer) {
+        stop()
+        val id = ++session
+        status.text = "Đang chuyển sang nhận..."
+        val base = "https://${offer.host}:${offer.port}"
+        thread {
+            try {
+                var der: ByteArray? = null
+                java.net.Socket().use { raw ->
+                    raw.connect(java.net.InetSocketAddress(offer.host, offer.port), 5000)
+                    raw.soTimeout = 5000
+                    (Tls.client(null) { der = it }.socketFactory.createSocket(raw, offer.host, offer.port, true) as SSLSocket)
+                        .use { it.startHandshake() }
+                }
+                val certificate = checkNotNull(der)
+                require(Tls.fingerprint(certificate) == offer.fingerprint)
+                val context = Tls.client(certificate)
+                activity.runOnUiThread { if (id == session) start(Peer(base, offer.token, context), id) }
+            } catch (_: Exception) {
+                show(id, "Không chuyển sang nhận được. Hãy ghép đôi lại.")
+            }
+        }
+    }
+
+    private fun start(next: Peer, id: Int) {
+        tls = next.tls
+        peer = next
+        thread { playAudio("${next.base}/audio?token=${next.token}", id) }
+        thread { watchSwap(next, id) }
+        thread {
+            while (id == session) {
+                try {
+                    val stream = open("${next.base}/video?token=${next.token}")
+                    connection = stream
+                    if (stream.responseCode == 401) {
+                        show(id, "Phiên đã hết hạn. Ghép đôi lại.")
+                        break
+                    }
+                    show(id, "Đang nhận hình")
+                    DataInputStream(BufferedInputStream(stream.inputStream)).use { read(it, id) }
+                } catch (_: Exception) {
+                    show(id, "Mất kết nối, đang thử lại...")
+                }
+                if (id == session) Thread.sleep(1500)
+            }
+        }
+    }
+
+    /** The sending device can ask to swap roles. */
+    private fun watchSwap(next: Peer, id: Int) {
+        while (id == session) {
+            Thread.sleep(1000)
+            try {
+                val reply = open("${next.base}/session?token=${next.token}")
+                if (JSONObject(reply.inputStream.bufferedReader().use { it.readText() }).optBoolean("swap")) {
+                    activity.runOnUiThread { if (id == session) onSwap(next) }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    /** A failed swap goes back to receiving in the same session. */
+    fun resume(previous: Peer) {
+        stop()
+        start(previous, ++session)
+    }
+
+    /** Tell the old sender that this phone sends now. Call off the UI thread. */
+    fun handOver(to: Peer, ownToken: String): Boolean = try {
+        val connection = URL("${to.base}/switch?token=${to.token}&peer=$ownToken&port=8765&fp=${Tls.ownFingerprint}" +
+            if (to.base.startsWith("https://127.0.0.1:")) "&host=127.0.0.1" else "")
+            .openConnection(Proxy.NO_PROXY) as HttpsURLConnection
+        connection.sslSocketFactory = to.tls.socketFactory
+        connection.setHostnameVerifier { _, _ -> true }
+        connection.connectTimeout = 5000
+        connection.readTimeout = 5000
+        connection.responseCode == 200
+    } catch (_: Exception) {
+        false
     }
 
     private fun line(input: InputStream): String {
@@ -250,7 +326,22 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
         }
     }
 
+    private var paused: Peer? = null
+
+    /** Leaving the app stops playback but keeps the session for when it returns. */
+    fun pause() {
+        val current = peer
+        stop()
+        paused = current
+    }
+
+    fun unpause() {
+        paused?.let { resume(it) }
+    }
+
     fun stop() {
+        paused = null
+        peer = null
         if (connection == null && audioConnection == null) {
             session++
             return

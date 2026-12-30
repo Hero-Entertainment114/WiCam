@@ -176,6 +176,10 @@ class AdbManager:
         except (OSError, subprocess.TimeoutExpired):
             pass  # The following command reports an actionable error.
 
+    def reverse(self, serial: str, device_port: int, host_port: int) -> None:
+        """Let the phone reach a server on this computer through the USB cable."""
+        self._run(["-s", serial, "reverse", f"tcp:{device_port}", f"tcp:{host_port}"], timeout=6)
+
     def restore_forward(self, handle: ForwardHandle) -> None:
         """Recreate our forward after a cable replug; fails harmlessly if it still exists."""
         try:
