@@ -1,7 +1,7 @@
 """WiCam sender for Windows, macOS and Linux: share this computer's webcam.
 
 Speaks the same protocol as the Android app, so WiCam receivers and browsers can connect.
-Video only (no microphone).
+Video and microphone, encrypted with TLS.
 """
 from __future__ import annotations
 
@@ -15,8 +15,11 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
+
+import net
 
 PORT = 8765
 DISCOVERY_PORT = 8766
@@ -41,6 +44,10 @@ class SenderState:
         self.running = True
         self.attempts = 0
         self.locked_until = 0.0
+        self.audio: deque[tuple[int, bytes]] = deque(maxlen=12)
+        self.audio_sequence = 0
+        self.audio_rate = 48000
+        self.audio_active = False
         self.new_pin()
 
     def new_pin(self) -> None:
@@ -64,6 +71,12 @@ class SenderState:
             self.new_pin()  # one-time PIN
             return True
 
+    def publish_audio(self, pcm: bytes) -> None:
+        with self.frame_ready:
+            self.audio_sequence += 1
+            self.audio.append((self.audio_sequence, pcm))
+            self.frame_ready.notify_all()
+
     def publish(self, jpeg: bytes) -> None:
         with self.frame_ready:
             self.jpeg = jpeg
@@ -82,7 +95,8 @@ def safe_host(header: str) -> bool:
         return False
 
 
-def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0") -> ThreadingHTTPServer:
+def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0", context=None) -> ThreadingHTTPServer:
+    scheme = "https" if context else "http"  # plain HTTP is only for the loopback OBS relay
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
 
@@ -110,7 +124,7 @@ def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0") -> 
                 if not state.consume(query.get("code", [""])[0]):
                     self.reply(403)
                     return
-                base = f"http://{header}"
+                base = f"{scheme}://{header}"
                 self.reply(200, "application/json", json.dumps({
                     "app": "WiCam", "paired": True, "device": platform.node(),
                     "video_url": f"{base}/video?token={state.token}",
@@ -129,11 +143,30 @@ def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0") -> 
             elif url.path == "/snapshot.jpg" and state.jpeg:
                 self.reply(200, "image/jpeg", state.jpeg)
             elif url.path == "/audio":
-                self.reply(409)
+                if state.audio_active:
+                    self.stream_audio()
+                else:
+                    self.reply(409)
             elif url.path == "/video":
                 self.stream()
             else:
                 self.reply(404)
+
+        def stream_audio(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-WiCam-Audio-Format", f"pcm_s16le; rate={state.audio_rate}; channels=1")
+            self.end_headers()
+            seen = state.audio_sequence
+            try:
+                while state.running and state.audio_active:
+                    with state.frame_ready:
+                        state.frame_ready.wait_for(lambda: state.audio_sequence != seen or not state.running, 0.5)
+                        chunks = [item for item in state.audio if item[0] > seen]
+                    for seen, pcm in chunks:
+                        self.wfile.write(pcm)
+            except OSError:
+                pass
 
         def stream(self) -> None:
             self.send_response(200)
@@ -154,7 +187,19 @@ def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0") -> 
             except OSError:
                 pass  # viewer left
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    class Server(ThreadingHTTPServer):
+        def finish_request(self, request, client_address) -> None:
+            if context is None:
+                super().finish_request(request, client_address)
+                return
+            request.settimeout(10)  # handshake runs in the client thread, never in accept()
+            with context.wrap_socket(request, server_side=True) as secured:
+                super().finish_request(secured, client_address)
+
+        def handle_error(self, request, client_address) -> None:
+            pass  # failed handshakes and dropped viewers are expected
+
+    server = Server((host, port), Handler)
     server.daemon_threads = True
     return server
 
@@ -183,76 +228,105 @@ def discovery(state: SenderState) -> None:
                     ip = local_ip()
                     sock.sendto(json.dumps({
                         "app": "WiCam", "name": f"WiCam · {platform.node()}", "ip": ip,
-                        "port": PORT, "base_url": f"http://{ip}:{PORT}", "pairing_required": True,
+                        "port": PORT, "base_url": f"https://{ip}:{PORT}", "pairing_required": True,
                     }).encode(), address)
             except OSError:
                 continue
 
 
-def capture(state: SenderState, camera: int) -> str:
-    """Publish frames until stopped. Returns an error message, or an empty string."""
-    import cv2
-    device = cv2.VideoCapture(camera, cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(camera)
-    try:
-        if not device.isOpened():
-            return f"Không mở được camera {camera}. Kiểm tra quyền camera hoặc chọn số khác."
-        device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+class Sender:
+    """One sending session. start() must run on the main thread (macOS camera permission)."""
+
+    def __init__(self, camera: int = 0, mic: bool = True, mic_device: Optional[int] = None) -> None:
+        import cv2
+        self.error = ""
+        self.preview = None
+        self.mic_stream = None
+        context, self.code = net.server_context()
+        self.device = cv2.VideoCapture(camera, cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(camera)
+        if not self.device.isOpened():
+            self.device.release()
+            raise RuntimeError(f"Không mở được camera {camera}. Kiểm tra quyền camera hoặc chọn số khác.")
+        self.device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        self.device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self.state = SenderState()
+        try:
+            self.server = make_server(self.state, context=context)
+        except OSError as error:
+            self.device.release()
+            raise RuntimeError(f"Cổng {PORT} đang bận ({error}).") from error
+        if mic:
+            self._start_mic(mic_device)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=discovery, args=(self.state,), daemon=True).start()
+        self.thread = threading.Thread(target=self._capture, daemon=True)
+        self.thread.start()
+
+    def _start_mic(self, mic_device: Optional[int]) -> None:
+        try:
+            import sounddevice as sd
+            rate = int(sd.query_devices(mic_device, "input")["default_samplerate"])
+            self.state.audio_rate = rate
+            self.mic_stream = sd.RawInputStream(
+                device=mic_device, samplerate=rate, channels=1, dtype="int16", blocksize=rate // 50,
+                callback=lambda data, *_: self.state.publish_audio(bytes(data)))
+            self.mic_stream.start()
+            self.state.audio_active = True
+        except Exception as error:  # video must keep working without a microphone
+            self.error = f"Không mở được microphone: {error}"
+
+    def _capture(self) -> None:
+        import cv2
         failures = 0
-        while state.running:
-            started = time.monotonic()
-            ok, frame = device.read()
-            if ok:
-                failures = 0
-                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        try:
+            while self.state.running:
+                started = time.monotonic()
+                ok, frame = self.device.read()
                 if ok:
-                    state.publish(encoded.tobytes())
-            else:
-                failures += 1
-                if failures > 50:
-                    return "Camera ngừng trả hình."
-                time.sleep(0.05)
-            time.sleep(max(0.0, 1 / 24 - (time.monotonic() - started)))
-        return ""
-    finally:
-        device.release()
+                    failures = 0
+                    self.preview = frame
+                    ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                    if ok:
+                        self.state.publish(encoded.tobytes())
+                else:
+                    failures += 1
+                    if failures > 50:
+                        self.error = "Camera ngừng trả hình."
+                        break
+                    time.sleep(0.05)
+                if time.monotonic() > self.state.pin_expires:
+                    self.state.new_pin()
+                time.sleep(max(0.0, 1 / 24 - (time.monotonic() - started)))
+        finally:
+            self.device.release()
+
+    def stop(self) -> None:
+        self.state.running = False
+        if self.mic_stream is not None:
+            self.mic_stream.close()
+        self.thread.join(timeout=3)
+        self.server.shutdown()
+        self.server.server_close()
 
 
 def main() -> None:
     camera = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0
-    state = SenderState()
     try:
-        server = make_server(state)
-    except OSError as error:
-        raise SystemExit(f"Cổng {PORT} đang bận ({error}). Đóng phiên WiCam khác rồi thử lại.")
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    threading.Thread(target=discovery, args=(state,), daemon=True).start()
-
-    def show() -> None:
-        print(f"Địa chỉ: http://{local_ip()}:{PORT}   PIN: {state.pin}", flush=True)
-
-    def watch() -> None:
-        pin = ""
-        while state.running:
-            if time.monotonic() > state.pin_expires:
-                state.new_pin()
-            if state.pin != pin:
-                pin = state.pin
-                show()
+        sender = Sender(camera)
+    except RuntimeError as error:
+        raise SystemExit(str(error))
+    print(f"Mã bảo mật: {sender.code}   {sender.error}\nNhấn Ctrl+C để dừng.")
+    pin = ""
+    try:
+        while sender.thread.is_alive():
+            if sender.state.pin != pin:
+                pin = sender.state.pin
+                print(f"Địa chỉ: https://{local_ip()}:{PORT}   PIN: {pin}", flush=True)
             time.sleep(1)
-
-    print("WiCam đang gửi camera. Nhấn Ctrl+C để dừng.")
-    threading.Thread(target=watch, daemon=True).start()
-    try:
-        error = capture(state, camera)  # main thread: macOS camera permission needs it
-        if error:
-            print(error)
     except KeyboardInterrupt:
         pass
     finally:
-        state.running = False
-        server.shutdown()
-        server.server_close()
+        sender.stop()
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ def test_forward_prefers_stable_local_port_and_tracks_ownership(monkeypatch: pyt
     monkeypatch.setattr(subprocess, "run", fake_run)
     handle = manager.create_wicam_forward("SERIAL")
     assert handle == ForwardHandle("SERIAL", 8765, 8765)
-    assert handle.base_url == "http://127.0.0.1:8765"
+    assert handle.base_url == "https://127.0.0.1:8765"
     manager.release_forward(handle)
     assert any(call[-3:] == ["forward", "--remove", "tcp:8765"] for call in calls)
     call_count = len(calls)

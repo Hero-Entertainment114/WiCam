@@ -18,7 +18,7 @@ def _http_url(value: Any, expected_host: str, expected_port: int | None) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError("Điện thoại không trả về URL hợp lệ.")
     parsed = urllib.parse.urlsplit(value)
-    if parsed.scheme != "http" or not parsed.hostname or parsed.hostname != expected_host:
+    if parsed.scheme != "https" or not parsed.hostname or parsed.hostname != expected_host:
         raise ValueError("URL ghép đôi không cùng địa chỉ với điện thoại đã tìm thấy.")
     if parsed.port != expected_port:
         raise ValueError("URL ghép đôi trả về cổng khác với thiết bị đã tìm thấy.")
@@ -28,7 +28,7 @@ def _http_url(value: Any, expected_host: str, expected_port: int | None) -> str:
 def parse_pair_response(payload: dict[str, Any], base_url: str) -> dict[str, str]:
     """Validate the three URLs returned after a successful PIN exchange."""
     base = urllib.parse.urlsplit(base_url)
-    if base.scheme != "http" or not base.hostname:
+    if base.scheme != "https" or not base.hostname:
         raise ValueError("Địa chỉ Wi-Fi của điện thoại không hợp lệ.")
     host = base.hostname
     port = base.port
@@ -67,6 +67,6 @@ def make_pair_url(base_url: str, code: str) -> str:
     normalized = normalize_pairing_code(code)
     base = base_url.rstrip("/")
     parsed = urllib.parse.urlsplit(base)
-    if parsed.scheme != "http" or not parsed.hostname:
+    if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("Địa chỉ điện thoại không hợp lệ.")
     return f"{base}/pair?{urllib.parse.urlencode({'code': normalized})}"

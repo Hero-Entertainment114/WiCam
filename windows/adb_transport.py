@@ -50,7 +50,7 @@ class ForwardHandle:
 
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.local_port}"
+        return f"https://127.0.0.1:{self.local_port}"
 
 
 class AdbManager:

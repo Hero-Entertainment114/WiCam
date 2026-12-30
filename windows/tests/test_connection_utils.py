@@ -22,18 +22,18 @@ def test_pairing_code_rejects_non_ascii_or_wrong_length(value: str) -> None:
 
 
 def test_pair_url_encodes_code_and_uses_selected_phone() -> None:
-    assert make_pair_url("http://192.168.1.12:8765/", "123 456") == "http://192.168.1.12:8765/pair?code=123456"
+    assert make_pair_url("https://192.168.1.12:8765/", "123 456") == "https://192.168.1.12:8765/pair?code=123456"
 
 
 def test_pair_response_returns_validated_endpoints() -> None:
     result = parse_pair_response(
         {
             "paired": True,
-            "video_url": "http://192.168.1.12:8765/video?token=abc",
-            "audio_url": "http://192.168.1.12:8765/audio?token=abc",
-            "browser_url": "http://192.168.1.12:8765/?token=abc",
+            "video_url": "https://192.168.1.12:8765/video?token=abc",
+            "audio_url": "https://192.168.1.12:8765/audio?token=abc",
+            "browser_url": "https://192.168.1.12:8765/?token=abc",
         },
-        "http://192.168.1.12:8765",
+        "https://192.168.1.12:8765",
     )
     assert result["video_url"].endswith("/video?token=abc")
     assert result["browser_url"].endswith("/?token=abc")
@@ -42,65 +42,65 @@ def test_pair_response_returns_validated_endpoints() -> None:
 def test_pair_response_rejects_url_from_other_host() -> None:
     payload = {
         "paired": True,
-        "video_url": "http://attacker.invalid:8765/video?token=abc",
-        "audio_url": "http://192.168.1.12:8765/audio?token=abc",
-        "browser_url": "http://192.168.1.12:8765/?token=abc",
+        "video_url": "https://attacker.invalid:8765/video?token=abc",
+        "audio_url": "https://192.168.1.12:8765/audio?token=abc",
+        "browser_url": "https://192.168.1.12:8765/?token=abc",
     }
     with pytest.raises(ValueError, match="cùng địa chỉ"):
-        parse_pair_response(payload, "http://192.168.1.12:8765")
+        parse_pair_response(payload, "https://192.168.1.12:8765")
 
 
 def test_pair_response_rejects_missing_token_or_wrong_path() -> None:
     payload = {
         "paired": True,
-        "video_url": "http://192.168.1.12:8765/?token=abc",
-        "audio_url": "http://192.168.1.12:8765/audio?token=abc",
-        "browser_url": "http://192.168.1.12:8765/?token=abc",
+        "video_url": "https://192.168.1.12:8765/?token=abc",
+        "audio_url": "https://192.168.1.12:8765/audio?token=abc",
+        "browser_url": "https://192.168.1.12:8765/?token=abc",
     }
     with pytest.raises(ValueError, match="URL video"):
-        parse_pair_response(payload, "http://192.168.1.12:8765")
+        parse_pair_response(payload, "https://192.168.1.12:8765")
 
 
 def test_pair_response_rejects_wrong_port() -> None:
     payload = {
         "paired": True,
-        "video_url": "http://192.168.1.12:8766/video?token=abc",
-        "audio_url": "http://192.168.1.12:8766/audio?token=abc",
-        "browser_url": "http://192.168.1.12:8766/?token=abc",
+        "video_url": "https://192.168.1.12:8766/video?token=abc",
+        "audio_url": "https://192.168.1.12:8766/audio?token=abc",
+        "browser_url": "https://192.168.1.12:8766/?token=abc",
     }
     with pytest.raises(ValueError, match="cổng khác"):
-        parse_pair_response(payload, "http://192.168.1.12:8765")
+        parse_pair_response(payload, "https://192.168.1.12:8765")
 
 
 def test_pair_response_rejects_different_session_tokens() -> None:
     payload = {
         "paired": True,
-        "video_url": "http://192.168.1.12:8765/video?token=video-token",
-        "audio_url": "http://192.168.1.12:8765/audio?token=audio-token",
-        "browser_url": "http://192.168.1.12:8765/?token=video-token",
+        "video_url": "https://192.168.1.12:8765/video?token=video-token",
+        "audio_url": "https://192.168.1.12:8765/audio?token=audio-token",
+        "browser_url": "https://192.168.1.12:8765/?token=video-token",
     }
     with pytest.raises(ValueError, match="cùng một phiên"):
-        parse_pair_response(payload, "http://192.168.1.12:8765")
+        parse_pair_response(payload, "https://192.168.1.12:8765")
 
 
 def test_pair_response_requires_explicit_success_flag() -> None:
     payload = {
         "paired": False,
-        "video_url": "http://192.168.1.12:8765/video?token=abc",
-        "audio_url": "http://192.168.1.12:8765/audio?token=abc",
-        "browser_url": "http://192.168.1.12:8765/?token=abc",
+        "video_url": "https://192.168.1.12:8765/video?token=abc",
+        "audio_url": "https://192.168.1.12:8765/audio?token=abc",
+        "browser_url": "https://192.168.1.12:8765/?token=abc",
     }
     with pytest.raises(ValueError, match="chưa xác nhận PIN"):
-        parse_pair_response(payload, "http://192.168.1.12:8765")
+        parse_pair_response(payload, "https://192.168.1.12:8765")
 
 
 def test_pair_response_accepts_adb_loopback_forward_endpoint():
-    base_url = "http://127.0.0.1:43127"
+    base_url = "https://127.0.0.1:43127"
     payload = {
         "paired": True,
-        "video_url": "http://127.0.0.1:43127/video?token=abc",
-        "audio_url": "http://127.0.0.1:43127/audio?token=abc",
-        "browser_url": "http://127.0.0.1:43127/?token=abc",
+        "video_url": "https://127.0.0.1:43127/video?token=abc",
+        "audio_url": "https://127.0.0.1:43127/audio?token=abc",
+        "browser_url": "https://127.0.0.1:43127/?token=abc",
     }
     parsed = parse_pair_response(payload, base_url)
     assert parsed["video_url"] == payload["video_url"]

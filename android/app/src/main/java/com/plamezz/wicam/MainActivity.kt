@@ -16,6 +16,7 @@ import android.os.IBinder
 import android.view.Gravity
 import android.view.Surface
 import android.widget.Button
+import android.view.View
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.app.AlertDialog
@@ -65,6 +66,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var liveBadge: TextView
     private lateinit var zoomBar: SeekBar
     private lateinit var updater: Updater
+    private lateinit var receiver: ReceiverView
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
@@ -131,8 +133,9 @@ class MainActivity : ComponentActivity() {
             clipToPadding = false
         }
         // Android 15 draws edge-to-edge: keep content clear of system bars and cutouts.
-        ViewCompat.setOnApplyWindowInsetsListener(scroll) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+        val page = column().apply { setBackgroundColor(BG) }
+        ViewCompat.setOnApplyWindowInsetsListener(page) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
@@ -198,6 +201,7 @@ class MainActivity : ComponentActivity() {
             typeface = android.graphics.Typeface.MONOSPACE; gravity = Gravity.CENTER; letterSpacing = 0.2f
         }
         pairing.addView(pairingCodeView, spaced(4))
+        pairing.addView(label("Mã bảo mật (đối chiếu khi ghép đôi): ${Tls.code}", 13f, TEXT, true))
         pairing.addView(label("Trên WiCam PC, chọn USB ADB hoặc Wi-Fi, nhập 6 số này rồi nhấn Ghép đôi. PIN chỉ dùng một lần.", 12f, MUTED))
         addressView = label("Đang kiểm tra địa chỉ mạng...", 12f, TEXT)
         pairing.addView(addressView, spaced(6))
@@ -209,11 +213,17 @@ class MainActivity : ComponentActivity() {
         pairing.addView(tile("Sao chép URL cho OBS") { copyUrl() }, spaced(8))
         root.addView(pairing, spaced(12))
 
-        root.addView(tile("Nhận hình từ thiết bị khác") {
-            startActivity(Intent(this, ReceiverActivity::class.java))
-        }, spaced(12))
         root.addView(tile("Kiểm tra cập nhật · v${BuildConfig.VERSION_NAME}") { updater.check(manual = true) }, spaced(12))
-        setContentView(scroll)
+        receiver = ReceiverView(this).apply { visibility = View.GONE }
+        fun select(receiving: Boolean) {
+            receiver.visibility = if (receiving) View.VISIBLE else View.GONE
+            scroll.visibility = if (receiving) View.GONE else View.VISIBLE
+            if (!receiving) receiver.stop()
+        }
+        page.addView(pair(tile("Gửi") { select(false) }, tile("Nhận") { select(true) }))
+        page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        page.addView(receiver, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(page)
     }
 
     private fun chooseQuality() {
@@ -452,7 +462,7 @@ class MainActivity : ComponentActivity() {
 
     private fun copyUrl() {
         val url = streamingService?.obsBrowserUrl.orEmpty()
-        if (url.startsWith("http://")) {
+        if (url.startsWith("https://")) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("WiCam OBS Browser Source", url))
             Toast.makeText(this, "Đã sao chép URL OBS Browser Source", Toast.LENGTH_SHORT).show()
@@ -495,6 +505,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         uiHandler.removeCallbacks(statsRunnable)
+        receiver.stop()
         streamingService?.setPreviewSurfaceProvider(null)
         if (isBound) {
             unbindService(connection)

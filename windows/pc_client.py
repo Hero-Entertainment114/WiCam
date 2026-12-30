@@ -21,6 +21,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+import net
+from send_panel import SendPanel
+from sender import SenderState, make_server
 from video_utils import fit_frame
 from mjpeg_reader import MjpegStreamReader
 from connection_utils import make_pair_url, normalize_pairing_code, parse_pair_response
@@ -36,7 +39,6 @@ except (ImportError, OSError):  # OSError: PortAudio missing
 DISCOVERY_PORT = 8766
 DISCOVERY_REQUEST = b"WICAM_DISCOVER_V1"
 PHONE_AUDIO_RATE_FALLBACK = 16000
-DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 SETTINGS_PATH = Path.home() / ".wicam.json"
 BG, CARD, FIELD, TEXT, MUTED, ACCENT, ON = "#0b0f14", "#151c26", "#222c3a", "#f2f5f8", "#93a3b8", "#6ee7c0", "#1f6f5b"
 
@@ -109,6 +111,13 @@ class WiCamClient:
         self._build_ui()
         self._load_audio_devices()
         self._load_settings()
+        # OBS cannot accept self-signed certificates: relay the video on this computer only.
+        self.relay = SenderState()
+        try:
+            self.relay_server = make_server(self.relay, port=8770, host="127.0.0.1")
+        except OSError:
+            self.relay_server = make_server(self.relay, port=0, host="127.0.0.1")
+        threading.Thread(target=self.relay_server.serve_forever, daemon=True).start()
         self.root.after(400, self.discover_devices)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(33, self._poll_queues)
@@ -127,8 +136,15 @@ class WiCamClient:
         ttk.Button(header, text="Kiểm tra cập nhật", command=self.check_for_updates).pack(side="right")
         label(self.root, color=TEXT, textvariable=self.status_var, padx=18, pady=8, wraplength=1120).pack(side="bottom", fill="x")
 
-        content = tk.Frame(self.root, bg=BG, padx=14)
-        content.pack(fill="both", expand=True)
+        self.style.configure("TNotebook", background=BG, borderwidth=0)
+        self.style.configure("TNotebook.Tab", padding=(24, 7))
+        self.style.map("TNotebook.Tab", background=[("selected", ON)], padding=[("selected", (24, 7))], expand=[("selected", (0, 0, 0, 0))])
+        tabs = ttk.Notebook(self.root)
+        tabs.pack(fill="both", expand=True, padx=8)
+        content = tk.Frame(tabs, bg=BG, padx=6, pady=8)
+        self.send_panel = SendPanel(tabs)
+        tabs.add(content, text="Nhận")
+        tabs.add(self.send_panel, text="Gửi")
         side = tk.Frame(content, bg=CARD)
         side.pack(side="left", fill="y", padx=(0, 12))
 
@@ -216,6 +232,9 @@ class WiCamClient:
         self.root.bind("<F11>", lambda _e: self.toggle_fullscreen())
         self.root.bind("<Escape>", lambda _e: self.root.attributes("-fullscreen", False))
         self.root.bind("<Control-s>", lambda _e: self.save_snapshot())
+
+    def _confirm_code(self, code: str) -> bool:
+        return messagebox.askyesno("Xác minh mã bảo mật", f"{code}\n\nMã này có giống hệt mã trên máy đang gửi không?")
 
     def toggle_fullscreen(self) -> None:
         self.root.attributes("-fullscreen", not self.root.attributes("-fullscreen"))
@@ -443,7 +462,7 @@ class WiCamClient:
         if not browser_url:
             video_url = self.url_var.get().strip()
             parts = urllib.parse.urlsplit(video_url)
-            if parts.scheme == "http" and parts.netloc and "token=" in parts.query and parts.path in ("/", "/index.html", "/video"):
+            if parts.scheme == "https" and parts.netloc and "token=" in parts.query and parts.path in ("/", "/index.html", "/video"):
                 browser_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/", parts.query, ""))
         if not browser_url:
             messagebox.showinfo("Chưa có URL camera", "Hãy ghép đôi điện thoại trước.")
@@ -514,13 +533,21 @@ class WiCamClient:
 
         url = self.url_var.get().strip()
         parsed = urllib.parse.urlsplit(url)
-        valid_manual = parsed.scheme == "http" and bool(parsed.netloc) and "token=" in parsed.query and parsed.path in ("/", "/index.html", "/video")
+        valid_manual = parsed.scheme == "https" and bool(parsed.netloc) and "token=" in parsed.query and parsed.path in ("/", "/index.html", "/video")
         if not valid_manual:
             messagebox.showerror("Chưa có mã ghép đôi", "Chọn điện thoại và nhập PIN 6 số, hoặc dán URL có token để kết nối thủ công.")
             return
         browser_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/", parsed.query, ""))
         video_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/video", parsed.query, ""))
         audio_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/audio", parsed.query, ""))
+        try:
+            certificate = net.fetch_cert(url)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Không kết nối được", str(error))
+            return
+        if not self._confirm_code(net.code_for(certificate)):
+            return
+        net.pin(certificate)
         self._start_streams(video_url, audio_url, browser_url, width, height, preview_fps, audio_device)
 
     def _pair_worker(
@@ -545,17 +572,26 @@ class WiCamClient:
                 transport_label = "Wi-Fi"
 
             pair_url = make_pair_url(base_url, code)
+            certificate = net.fetch_cert(base_url)
+            answer: queue.Queue[bool] = queue.Queue()
+            self.messages.put(("confirm", (net.code_for(certificate), answer)))
+            while answer.empty():
+                if self.closing.wait(0.1):
+                    return
+            if not answer.get():
+                raise RuntimeError("Đã hủy vì mã bảo mật không được xác nhận.")
+            net.pin(certificate)
             health_url = base_url.rstrip("/") + "/health"
             health_request = urllib.request.Request(
                 health_url,
-                headers={"User-Agent": "WiCam-Windows/1.5.0", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.6.0", "Cache-Control": "no-store"},
             )
             health: Optional[dict[str, Any]] = None
             health_last_error = "chưa có phản hồi"
             health_deadline = time.monotonic() + 8.0
             while time.monotonic() < health_deadline and not self.closing.is_set():
                 try:
-                    with DIRECT.open(health_request, timeout=1.5) as health_response:
+                    with net.open(health_request, timeout=1.5) as health_response:
                         candidate = json.loads(health_response.read(2048).decode("utf-8"))
                     if candidate.get("app") == "WiCam" and candidate.get("ready") is True:
                         health = candidate
@@ -579,9 +615,9 @@ class WiCamClient:
 
             request = urllib.request.Request(
                 pair_url,
-                headers={"User-Agent": "WiCam-Windows/1.5.0", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.6.0", "Cache-Control": "no-store"},
             )
-            with DIRECT.open(request, timeout=6) as response:
+            with net.open(request, timeout=6) as response:
                 payload = json.loads(response.read(8192).decode("utf-8"))
             endpoints = parse_pair_response(payload, base_url)
             if payload.get("paired") is not True:
@@ -630,7 +666,7 @@ class WiCamClient:
         connection_label: str = "Wi-Fi"
     ) -> None:
         self.url_var.set(video_url)
-        self.browser_url = browser_url
+        self.browser_url = f"http://127.0.0.1:{self.relay_server.server_address[1]}/?token={self.relay.token}"
         self.paired_audio_url = audio_url
         self.pairing_code_var.set("")
         self.copy_url_button.configure(state="normal")
@@ -713,6 +749,7 @@ class WiCamClient:
                     while not stop_event.is_set():
                         jpeg = reader.read_jpeg()
                         self.last_jpeg = jpeg
+                        self.relay.publish(jpeg)
                         retry_delay = 0.75
                         now = time.monotonic()
                         metric_frames += 1
@@ -786,8 +823,8 @@ class WiCamClient:
         while not stop_event.is_set():
             response = None
             try:
-                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.5.0"})
-                response = DIRECT.open(request, timeout=3)
+                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.6.0"})
+                response = net.open(request, timeout=3)
                 with self.audio_response_lock:
                     self.audio_response = response
 
@@ -899,6 +936,9 @@ class WiCamClient:
                         self.status_var.set(f"Có bản cập nhật: {info.latest_version}")
                     else:
                         self.status_var.set("WiCam đang ở phiên bản mới nhất.")
+                elif kind == "confirm":
+                    code, answer = message
+                    answer.put(self._confirm_code(code))
                 elif kind == "adb_ready":
                     self.status_var.set(str(message))
                     self.adb_button.configure(state="normal")
@@ -925,6 +965,8 @@ class WiCamClient:
                     self.status_var.set(str(message))
                     messagebox.showerror("Ghép đôi thất bại", str(message))
                 elif kind == "metrics":
+                    if self.running:
+                        self.connect_button.configure(state="disabled", text="Đang nhận hình")
                     fps_value, bitrate_value = message
                     self.metrics_var.set(f"FPS nhận: {fps_value:.1f}  ·  Bitrate: {bitrate_value:.0f} kbps  ·  Preview: {self.fps_var.get()} FPS")
                 elif kind == "audio_status":
@@ -936,6 +978,8 @@ class WiCamClient:
                 elif kind == "audio_error":
                     self.status_var.set(str(message) + " · Video vẫn tiếp tục.")
                 elif kind == "devices":
+                    if self.running or self.connecting:
+                        continue  # a late discovery result must not disturb a live session
                     result = message
                     self.discovered = result["items"]
                     names = list(self.discovered)
@@ -998,6 +1042,9 @@ class WiCamClient:
 
     def close(self) -> None:
         self._save_settings()
+        self.send_panel.stop()
+        self.relay.running = False
+        threading.Thread(target=self.relay_server.shutdown, daemon=True).start()
         with self.lifecycle_lock:
             self.closing.set()
             self.stop_event.set()

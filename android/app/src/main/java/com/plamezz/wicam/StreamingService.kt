@@ -131,11 +131,11 @@ class StreamingService : LifecycleService() {
     @Volatile private var lastEncodedAt = 0L
 
     val videoUrl: String
-        get() = currentIp?.let { "http://$it:$SERVER_PORT/video?token=$accessToken" } ?: ""
+        get() = currentIp?.let { "https://$it:$SERVER_PORT/video?token=$accessToken" } ?: ""
     val obsBrowserUrl: String
-        get() = currentIp?.let { "http://$it:$SERVER_PORT/?token=$accessToken" } ?: ""
+        get() = currentIp?.let { "https://$it:$SERVER_PORT/?token=$accessToken" } ?: ""
     val audioUrl: String
-        get() = currentIp?.let { "http://$it:$SERVER_PORT/audio?token=$accessToken" } ?: ""
+        get() = currentIp?.let { "https://$it:$SERVER_PORT/audio?token=$accessToken" } ?: ""
     val isMicEnabled: Boolean get() = micEnabled
     val isStreaming: Boolean get() = streaming
     val currentPairingCode: String get() = pairingCode
@@ -192,7 +192,7 @@ class StreamingService : LifecycleService() {
     /** Resolve the request's reachable origin for either LAN or adb-forward transport. */
     private fun pairingBaseUrlFromHost(requestHost: String?): String? {
         val rawHost = requestHost?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val uri = try { URI("http://$rawHost") } catch (_: Exception) { return null }
+        val uri = try { URI("https://$rawHost") } catch (_: Exception) { return null }
         val host = uri.host ?: return null
         if (uri.rawUserInfo != null || (uri.rawPath.isNotEmpty() && uri.rawPath != "/") || uri.rawQuery != null || uri.rawFragment != null) return null
         val port = if (uri.port == -1) SERVER_PORT else uri.port
@@ -203,10 +203,10 @@ class StreamingService : LifecycleService() {
         // For Wi-Fi, accept only the phone's own current IPv4 address/port.
         val isLoopback = host == "127.0.0.1" || host.equals("localhost", ignoreCase = true)
         val localIps = setOfNotNull(findLocalIpv4(), currentIp)
-        if (isLoopback) return "http://$host:$port"
+        if (isLoopback) return "https://$host:$port"
         if (host !in localIps || port != SERVER_PORT) return null
         currentIp = host
-        return "http://$host:$port"
+        return "https://$host:$port"
     }
 
     /** Validate and consume the one-time PIN atomically, then return URLs reachable on this transport. */
@@ -813,7 +813,7 @@ class StreamingService : LifecycleService() {
                                 .put("name", "WiCam · ${Build.MODEL}")
                                 .put("ip", ip)
                                 .put("port", SERVER_PORT)
-                                .put("base_url", "http://$ip:$SERVER_PORT")
+                                .put("base_url", "https://$ip:$SERVER_PORT")
                                 .put("pairing_required", true)
                                 .toString()
                                 .toByteArray(Charsets.UTF_8)
@@ -941,12 +941,19 @@ private class MjpegServer(
 
     private fun handleClient(client: java.net.Socket) {
         var countedVideoClient = false
-        client.use { socket ->
+        try {
+            client.soTimeout = 10_000
+            client.tcpNoDelay = true
+            client.keepAlive = true
+            client.sendBufferSize = 64 * 1024
+        } catch (_: Exception) {}
+        val secured = try { Tls.wrap(client) } catch (error: Exception) {
+            Log.w("WiCam", "TLS không khởi tạo được", error)
+            try { client.close() } catch (_: Exception) {}
+            return
+        }
+        secured.use { socket ->
             try {
-                socket.soTimeout = 10_000
-                socket.tcpNoDelay = true
-                socket.keepAlive = true
-                socket.sendBufferSize = 64 * 1024
                 val reader = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
                 val requestLine = reader.readLine() ?: return
                 val requestParts = requestLine.split(' ')
