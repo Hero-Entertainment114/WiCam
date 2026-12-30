@@ -49,7 +49,16 @@ object Tls {
 
     fun wrap(client: Socket): SSLSocket =
         (server.socketFactory.createSocket(client, null, client.port, true) as SSLSocket)
-            .apply { useClientMode = false }
+            .apply {
+                useClientMode = false
+                enableModernTls()
+            }
+
+    private fun SSLSocket.enableModernTls() {
+        val allowed = supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }
+        if (allowed.isEmpty()) throw java.security.GeneralSecurityException("Thiết bị không hỗ trợ TLS 1.2 trở lên")
+        enabledProtocols = allowed.toTypedArray()
+    }
 
     /** pin == null is only for reading the certificate to show its code; no data is sent then. */
     fun client(pin: ByteArray?, seen: (ByteArray) -> Unit = {}): SSLContext {

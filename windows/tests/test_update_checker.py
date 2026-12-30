@@ -36,7 +36,7 @@ def test_check_latest_detects_newer_release_and_preserves_release_notes() -> Non
 
 
 def test_check_latest_does_not_offer_same_or_older_version() -> None:
-    for tag in ("v1.2.1", "v1.2.0"):
+    for tag in ("v1.6.3", "v1.6.2"):
         payload = {"tag_name": tag}
         response = io.BytesIO(json.dumps(payload).encode("utf-8"))
         with patch("update_checker.urllib.request.urlopen", return_value=response):

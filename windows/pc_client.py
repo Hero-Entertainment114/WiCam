@@ -49,9 +49,9 @@ class WiCamClient:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"WiCam Receiver {CURRENT_VERSION} · {platform.system()}")
-        self.root.geometry("1180x760")
-        self.root.minsize(860, 560)
-        self.root.configure(bg="#0b1220")
+        self.root.geometry("1320x820")
+        self.root.minsize(1000, 650)
+        self.root.configure(bg=BG)
         self.style = ttk.Style(self.root)
         try:
             self.style.theme_use("clam")
@@ -61,10 +61,16 @@ class WiCamClient:
         st.configure(".", background=CARD, foreground=TEXT, font=("Segoe UI", 10),
                      bordercolor=FIELD, lightcolor=FIELD, darkcolor=FIELD, troughcolor=BG)
         st.configure("Vertical.TScrollbar", background=FIELD, arrowcolor=MUTED)
-        st.configure("TButton", background=FIELD, padding=(10, 8), borderwidth=0, focuscolor=ACCENT)
+        st.configure("TButton", background=FIELD, padding=(12, 9), borderwidth=0, focuscolor=ACCENT)
         st.map("TButton", background=[("disabled", CARD), ("active", "#2e3b4d")], foreground=[("disabled", "#5d6b7e")])
-        st.configure("Accent.TButton", background=ON, font=("Segoe UI", 11, "bold"))
+        st.configure("Accent.TButton", background=ON, foreground=TEXT,
+                     padding=(14, 10), font=("Segoe UI", 10, "bold"))
         st.map("Accent.TButton", background=[("disabled", CARD), ("active", "#278a71")])
+        st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(8, 5, 8, 0))
+        st.configure("TNotebook.Tab", background=CARD, foreground=MUTED,
+                     padding=(26, 10), font=("Segoe UI", 10, "bold"), borderwidth=0)
+        st.map("TNotebook.Tab", background=[("selected", ON), ("active", FIELD)],
+               foreground=[("selected", TEXT), ("active", TEXT)])
         st.configure("TCombobox", fieldbackground=FIELD, background=FIELD, arrowcolor=TEXT, padding=5)
         st.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", TEXT)])
         st.configure("TEntry", fieldbackground=FIELD, insertcolor=TEXT, padding=6)
@@ -83,6 +89,7 @@ class WiCamClient:
         self.status_var = tk.StringVar(value="Sẵn sàng · Có thể kết nối bằng USB ADB hoặc Wi-Fi.")
         self.pair_status_var = tk.StringVar(value="Chưa ghép đôi · Nhập PIN đang hiển thị trên điện thoại.")
         self.metrics_var = tk.StringVar(value="FPS: --  ·  Bitrate: --  ·  Luồng: chờ kết nối")
+        self.connection_state_var = tk.StringVar(value="● SẴN SÀNG")
 
         self.stop_event = threading.Event()
         self.audio_stop_event = threading.Event()
@@ -125,32 +132,45 @@ class WiCamClient:
         self.root.after(33, self._poll_queues)
 
     def _build_ui(self) -> None:
-        def label(parent: tk.Widget, text: str = "", color: str = MUTED, size: int = 9, **kw: Any) -> tk.Label:
+        def label(
+            parent: tk.Widget, text: str = "", color: str = MUTED, size: int = 9,
+            bold: bool = False, **kw: Any
+        ) -> tk.Label:
             kw.setdefault("bg", CARD)
-            return tk.Label(parent, text=text, fg=color, font=("Segoe UI", size), justify="left", anchor="w", **kw)
+            font = kw.pop("font", ("Segoe UI", size, "bold") if bold else ("Segoe UI", size))
+            return tk.Label(parent, text=text, fg=color, font=font, justify="left", anchor="w", **kw)
 
         def section(title: str) -> None:
             label(body, title, ACCENT, 9).pack(fill="x", pady=(14, 4))
 
-        header = tk.Frame(self.root, bg=BG, padx=18, pady=10)
+        header = tk.Frame(self.root, bg=BG, padx=22, pady=14)
         header.pack(fill="x")
-        label(header, "WiCam", TEXT, 20, bg=BG).pack(side="left")
-        ttk.Button(header, text="Kiểm tra cập nhật", command=self.check_for_updates).pack(side="right")
-        label(self.root, color=TEXT, textvariable=self.status_var, padx=18, pady=8, wraplength=1120).pack(side="bottom", fill="x")
+        brand = tk.Frame(header, bg=BG)
+        brand.pack(side="left", fill="y")
+        label(brand, "WiCam", TEXT, 22, bold=True, bg=BG).pack(anchor="w")
+        label(brand, "CAMERA LINK  /  DESKTOP STUDIO", MUTED, 8, bg=BG).pack(anchor="w", pady=(1, 0))
+        header_actions = tk.Frame(header, bg=BG)
+        header_actions.pack(side="right")
+        tk.Label(header_actions, textvariable=self.connection_state_var, bg=CARD, fg=ACCENT,
+                 font=("Segoe UI", 9, "bold"), padx=13, pady=8).pack(side="left", padx=(0, 10))
+        ttk.Button(header_actions, text="Kiểm tra cập nhật", command=self.check_for_updates).pack(side="left")
 
-        self.style.configure("TNotebook", background=BG, borderwidth=0)
-        self.style.configure("TNotebook.Tab", padding=(24, 7))
-        self.style.map("TNotebook.Tab", background=[("selected", ON)], padding=[("selected", (24, 7))], expand=[("selected", (0, 0, 0, 0))])
+        footer = tk.Frame(self.root, bg=CARD, padx=18, pady=8)
+        footer.pack(side="bottom", fill="x")
+        label(footer, color=TEXT, textvariable=self.status_var, bg=CARD,
+              wraplength=1200).pack(fill="x")
+
         tabs = ttk.Notebook(self.root)
-        tabs.pack(fill="both", expand=True, padx=8)
-        content = tk.Frame(tabs, bg=BG, padx=6, pady=8)
+        tabs.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+        content = tk.Frame(tabs, bg=BG, padx=8, pady=10)
         self.tabs, self.receive_tab = tabs, content
         self.usb_serial = ""
         self.send_panel = SendPanel(tabs, self.become_receiver)
         tabs.add(content, text="Nhận")
         tabs.add(self.send_panel, text="Gửi")
-        side = tk.Frame(content, bg=CARD)
-        side.pack(side="left", fill="y", padx=(0, 12))
+        side = tk.Frame(content, bg=CARD, width=350, highlightthickness=1, highlightbackground=FIELD)
+        side.pack(side="left", fill="y", padx=(0, 14))
+        side.pack_propagate(False)
 
         # Connect buttons stay pinned; settings above scroll on small or scaled screens.
         actions = tk.Frame(side, bg=CARD, padx=14, pady=10)
@@ -161,7 +181,7 @@ class WiCamClient:
         self.stop_button.pack(fill="x")
         ttk.Button(actions, text="⇄ Đảo chiều (chuyển sang gửi)", command=self.become_sender).pack(fill="x", pady=(6, 0))
 
-        width = int(self.root.winfo_fpixels("3.6i"))
+        width = int(self.root.winfo_fpixels("3.25i"))
         canvas = tk.Canvas(side, bg=CARD, width=width, highlightthickness=0)
         bar = ttk.Scrollbar(side, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=bar.set)
@@ -222,18 +242,28 @@ class WiCamClient:
         self.url_entry = ttk.Entry(body, textvariable=self.url_var)
         self.url_entry.pack(fill="x", pady=(0, 10))
 
-        right = tk.Frame(content, bg="#000000")
+        right = tk.Frame(content, bg=BG)
         right.pack(side="left", fill="both", expand=True)
-        tools = tk.Frame(right, bg=CARD, padx=8, pady=6)
-        tools.pack(side="top", fill="x")
-        ttk.Button(tools, text="Chụp ảnh (Ctrl+S)", command=self.save_snapshot).pack(side="left")
+        tools = tk.Frame(right, bg=CARD, padx=12, pady=10,
+                         highlightthickness=1, highlightbackground=FIELD)
+        tools.pack(side="top", fill="x", pady=(0, 10))
+        label(tools, "LIVE PREVIEW", ACCENT, 9, bg=CARD, bold=True).pack(side="left", padx=(0, 14))
+        ttk.Button(tools, text="Chụp ảnh", command=self.save_snapshot).pack(side="left")
         ttk.Button(tools, text="Xoay 90°", command=self.rotate_preview).pack(side="left", padx=6)
-        ttk.Checkbutton(tools, text="Lật gương", variable=self.mirror_var).pack(side="left")
-        ttk.Button(tools, text="Toàn màn hình (F11)", command=self.toggle_fullscreen).pack(side="right")
-        label(right, color=ACCENT, textvariable=self.metrics_var, padx=10, pady=7).pack(side="bottom", fill="x")
-        self.preview_label = tk.Label(right, text="CHƯA CÓ TÍN HIỆU", bg="#000000", fg=MUTED, font=("Segoe UI", 16, "bold"))
+        ttk.Checkbutton(tools, text="Lật gương", variable=self.mirror_var).pack(side="left", padx=4)
+        ttk.Button(tools, text="Toàn màn hình · F11", command=self.toggle_fullscreen).pack(side="right")
+
+        stage = tk.Frame(right, bg="#05080c", padx=10, pady=10,
+                         highlightthickness=1, highlightbackground=FIELD)
+        stage.pack(fill="both", expand=True)
+        self.preview_label = tk.Label(stage, text="CHƯA CÓ TÍN HIỆU", bg="#05080c", fg=MUTED,
+                                      font=("Segoe UI", 16, "bold"))
         self.preview_label.pack(fill="both", expand=True)
         self.preview_label.pack_propagate(False)
+        metrics_card = tk.Frame(right, bg=CARD, padx=14, pady=9,
+                                highlightthickness=1, highlightbackground=FIELD)
+        metrics_card.pack(side="bottom", fill="x", pady=(10, 0))
+        label(metrics_card, color=ACCENT, textvariable=self.metrics_var, bg=CARD, size=9).pack(fill="x")
         self.root.bind("<F11>", lambda _e: self.toggle_fullscreen())
         self.root.bind("<Escape>", lambda _e: self.root.attributes("-fullscreen", False))
         self.root.bind("<Control-s>", lambda _e: self.save_snapshot())
@@ -528,6 +558,7 @@ class WiCamClient:
                 messagebox.showerror("Mã ghép đôi không hợp lệ", str(error))
                 return
             self.connecting = True
+            self.connection_state_var.set("● ĐANG GHÉP ĐÔI")
             self.connect_button.configure(state="disabled", text="Đang xác thực PIN…")
             self.pair_status_var.set("Đang chuẩn bị kết nối và xác thực PIN…")
             transport_label = "USB · ADB" if device.get("transport") == "usb" else "Wi-Fi"
@@ -685,6 +716,7 @@ class WiCamClient:
         audio_stop_event = threading.Event()
         self.audio_stop_event = audio_stop_event
         self.running = True
+        self.connection_state_var.set("● ĐANG KẾT NỐI")
         self.connect_button.configure(state="disabled", text="Đang kết nối…")
         self.stop_button.configure(state="normal")
         self.status_var.set(f"PIN hợp lệ. Đang mở luồng video qua {connection_label}…")
@@ -771,6 +803,7 @@ class WiCamClient:
         self.audio_stop_event.set()
         self._close_audio_response()
         self._release_stream_reader()
+        self.connection_state_var.set("● ĐANG NGẮT")
         self.status_var.set("Đang ngắt kết nối...")
         self.stop_button.configure(state="disabled")
 
@@ -1019,7 +1052,12 @@ class WiCamClient:
                 elif kind == "update_error":
                     self.status_var.set(f"Không kiểm tra được cập nhật: {message}")
                 elif kind == "status":
-                    self.status_var.set(str(message))
+                    text = str(message)
+                    if "Đã nhận MJPEG" in text:
+                        self.connection_state_var.set("● ĐANG PHÁT")
+                    elif "Mất luồng video" in text:
+                        self.connection_state_var.set("● ĐANG KẾT NỐI LẠI")
+                    self.status_var.set(text)
                 elif kind == "paired":
                     self.connecting = False
                     self.connect_button.configure(state="disabled", text="Đã ghép đôi · đang kết nối")
@@ -1033,6 +1071,7 @@ class WiCamClient:
                     self.pair_status_var.set(f"ĐÃ GHÉP ĐÔI · {data['device']} · {data.get('transport_label', 'Wi-Fi')}.")
                 elif kind == "pair_error":
                     self.connecting = False
+                    self.connection_state_var.set("● SẴN SÀNG")
                     self.connect_button.configure(state="normal", text="Ghép đôi & kết nối")
                     self.pair_status_var.set("Ghép đôi thất bại · kiểm tra PIN, thiết bị và phương thức kết nối.")
                     self.status_var.set(str(message))
@@ -1079,6 +1118,7 @@ class WiCamClient:
                             base_message = "Không tìm thấy điện thoại USB hoặc Wi-Fi."
                         self.status_var.set(base_message + (" · " + extra if extra else ""))
                 elif kind == "stopped":
+                    self.connection_state_var.set("● SẴN SÀNG")
                     self.adb_manager.release_forward(self.active_adb_forward)
                     self.active_adb_forward = None
                     self.running = False

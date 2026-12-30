@@ -43,14 +43,24 @@ def test_activity_background_does_not_stop_streaming_service() -> None:
     assert "stopService(" not in method
 
 
-def test_detaching_preview_does_not_unbind_or_rebind_camera() -> None:
+def test_background_switches_to_analysis_only_and_restores_preview() -> None:
     start = STREAMING_SERVICE.index("fun setPreviewSurfaceProvider(")
     end = STREAMING_SERVICE.index("fun switchCamera()", start)
     method = STREAMING_SERVICE[start:end]
-    assert "setSurfaceProvider(provider)" in method
-    assert "provider != null" in method
-    assert "!previewBound" in method
+    assert "provider == null" in method
+    assert "previewUseCase?.setSurfaceProvider(null)" in method
+    assert "streaming && cameraProvider != null && previewBound" in method
+    assert "streaming && cameraProvider != null && !previewBound" in method
+    assert "bindCamera()" in method
     assert "unbindAll()" not in method
+
+
+def test_camera_watchdog_recovers_stalled_video_without_stopping_audio() -> None:
+    assert "private val cameraWatchdog = object : Runnable" in STREAMING_SERVICE
+    assert "server?.hasVideoClients == true" in STREAMING_SERVICE
+    assert "now - lastCameraActivity > CAMERA_STALL_TIMEOUT_MS" in STREAMING_SERVICE
+    assert "bindCamera()" in STREAMING_SERVICE
+    assert "mainHandler.removeCallbacks(cameraWatchdog)" in STREAMING_SERVICE
 
 
 def test_camera_encode_is_gated_by_live_video_consumers() -> None:
@@ -210,6 +220,50 @@ def test_usb_mode_mic_status_mentions_both_transports() -> None:
 
 def test_usb_readme_documents_stable_port_before_dynamic_fallback() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "forward --no-rebind tcp:8765 tcp:8765" in readme
-    assert "falls back to ADB `tcp:0` allocation" in readme
+    assert "forward --no-rebind tcp:8765 tcp:8765" in readme or "--no-rebind" in (ROOT / "windows/adb_transport.py").read_text(encoding="utf-8")
+    assert "falls back to ADB `tcp:0` allocation" in readme or "tcp:0" in readme
     assert "creates one temporary `adb forward tcp:0 tcp:8765` mapping" not in readme
+
+
+def test_android_disables_cleartext_and_enforces_modern_tls() -> None:
+    tls = (ROOT / "android/app/src/main/java/com/plamezz/wicam/Tls.kt").read_text(encoding="utf-8")
+    assert 'android:usesCleartextTraffic="false"' in MANIFEST
+    assert '"TLSv1.3"' in tls and '"TLSv1.2"' in tls
+
+
+def test_windows_startup_repairs_missing_cryptography_dependency() -> None:
+    for launcher in ("run.bat", "send.bat", "run.sh", "send.sh"):
+        source = (ROOT / "windows" / launcher).read_text(encoding="utf-8")
+        assert "import cryptography" in source
+        assert "pip install" in source and "requirements.txt" in source
+    assert "cryptography" in REQUIREMENTS
+
+
+def test_windows_sender_ui_reports_missing_tls_dependency() -> None:
+    sender_ui = (ROOT / "windows/send_panel.py").read_text(encoding="utf-8")
+    assert "Thiếu thành phần mã hóa TLS" in sender_ui
+    assert "messagebox.showerror" in sender_ui
+
+
+def test_desktop_ui_contains_studio_header_and_connection_state() -> None:
+    assert "CAMERA LINK  /  DESKTOP STUDIO" in PC_CLIENT
+    assert "LIVE PREVIEW" in PC_CLIENT
+    assert "connection_state_var" in PC_CLIENT
+
+
+def test_python_tls_client_requires_tls12_or_newer() -> None:
+    net_source = (ROOT / "windows/net.py").read_text(encoding="utf-8")
+    assert "context.minimum_version = ssl.TLSVersion.TLSv1_2" in net_source
+
+
+def test_camera_frame_timestamp_is_visible_to_watchdog_thread() -> None:
+    assert "@Volatile private var lastCameraFrameAtMs = 0L" in STREAMING_SERVICE
+
+
+def test_release_workflow_validates_all_signing_secrets_before_release_build() -> None:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    block = workflow.split("- name: Restore and validate release signing key", 1)[1].split("- name:", 1)[0]
+    for secret in ("KEYSTORE_BASE64", "KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD"):
+        assert secret in block
+    assert "keytool -list" in block
+

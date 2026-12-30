@@ -122,7 +122,8 @@ class StreamingService : LifecycleService() {
     @Volatile private var encodeAverageMs = 0.0
     @Volatile private var encodedFps = 0.0
     @Volatile private var cameraInputFps = 0.0
-    private var lastCameraFrameAtMs = 0L
+    @Volatile private var lastCameraFrameAtMs = 0L
+    @Volatile private var lastCameraBindAtMs = 0L
     private var encodeWindowStartMs = 0L
     private var encodeWindowFrames = 0
     private var lastAdaptiveAdjustMs = 0L
@@ -130,6 +131,23 @@ class StreamingService : LifecycleService() {
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var lastEncodedAt = 0L
+
+    // CameraX may stop delivering frames after a preview surface is detached by Home/task switch.
+    // Keep the background graph analysis-only and recover a stalled camera without touching mic/network.
+    private val cameraWatchdog = object : Runnable {
+        override fun run() {
+            if (!streaming) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            val server = mjpegServer
+            val hasViewer = server?.hasVideoClients == true
+            val lastCameraActivity = max(lastCameraFrameAtMs, lastCameraBindAtMs)
+            if (hasViewer && cameraProvider != null && now - lastCameraActivity > CAMERA_STALL_TIMEOUT_MS) {
+                Log.w(TAG, "Không nhận frame camera trong ${now - lastCameraActivity}ms; đang khôi phục camera graph")
+                bindCamera()
+            }
+            mainHandler.postDelayed(this, CAMERA_WATCHDOG_INTERVAL_MS)
+        }
+    }
 
     val videoUrl: String
         get() = currentIp?.let { "https://$it:$SERVER_PORT/video?token=$accessToken" } ?: ""
@@ -261,13 +279,17 @@ class StreamingService : LifecycleService() {
 
     fun setPreviewSurfaceProvider(provider: Preview.SurfaceProvider?) {
         previewSurfaceProvider = provider
-        previewUseCase?.setSurfaceProvider(provider)
-        // Keep the bound Preview use-case alive while the Activity is backgrounded.
-        // Rebinding the entire camera graph on every Home/return transition can
-        // interrupt ImageAnalysis and drop the network stream for several seconds.
-        // Only bind again when the first visible Preview was not part of the graph.
-        if (provider != null && streaming && cameraProvider != null && !previewBound) {
+        if (provider == null) {
+            // Do not keep a Preview use-case bound to a dead Activity Surface. Rebind only
+            // at this state transition, with ImageAnalysis alone, so background capture
+            // continues independently of the Activity/Preview lifecycle.
+            previewUseCase?.setSurfaceProvider(null)
+            if (streaming && cameraProvider != null && previewBound) bindCamera()
+        } else if (streaming && cameraProvider != null && !previewBound) {
+            // Recreate the preview use-case when the Activity returns to the foreground.
             bindCamera()
+        } else {
+            previewUseCase?.setSurfaceProvider(provider)
         }
     }
 
@@ -424,6 +446,8 @@ class StreamingService : LifecycleService() {
             server.start()
             mjpegServer = server
             streaming = true
+            mainHandler.removeCallbacks(cameraWatchdog)
+            mainHandler.postDelayed(cameraWatchdog, CAMERA_WATCHDOG_INTERVAL_MS)
         }
         currentIp = findLocalIpv4()
         startDiscoveryResponder()
@@ -438,7 +462,7 @@ class StreamingService : LifecycleService() {
         future.addListener({
             try {
                 cameraProvider = future.get()
-                bindCamera()
+                if (streaming) bindCamera()
             } catch (error: Exception) {
                 Log.e(TAG, "Không khởi tạo được CameraX", error)
             }
@@ -446,8 +470,11 @@ class StreamingService : LifecycleService() {
     }
 
     private fun bindCamera() {
+        if (!streaming) return
         val provider = cameraProvider ?: return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        lastCameraBindAtMs = android.os.SystemClock.elapsedRealtime()
+        lastCameraFrameAtMs = 0L
         try {
             provider.unbindAll()
             val resolutionSelector = ResolutionSelector.Builder()
@@ -870,6 +897,7 @@ class StreamingService : LifecycleService() {
 
     private fun stopInfrastructure() {
         streaming = false
+        mainHandler.removeCallbacks(cameraWatchdog)
         mjpegServer?.stop()
         mjpegServer = null
         discoveryRunning = false
@@ -887,6 +915,9 @@ class StreamingService : LifecycleService() {
 
 data class FramePacket(val sequence: Long, val jpeg: ByteArray)
 data class AudioPacket(val sequence: Long, val pcm: ByteArray)
+
+private const val CAMERA_STALL_TIMEOUT_MS = 3_500L
+private const val CAMERA_WATCHDOG_INTERVAL_MS = 1_500L
 
 private const val PAIR_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WiCam</title><body style="background:#0b0f14;color:#f2f5f8;font:18px sans-serif;text-align:center;padding:40px">

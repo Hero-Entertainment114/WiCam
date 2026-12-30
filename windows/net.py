@@ -7,6 +7,7 @@ import http.client
 import ipaddress
 import os
 import ssl
+import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -32,8 +33,9 @@ def pin(der: bytes) -> None:
     global _opener, pinned
     pinned = der
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE  # replaced by the exact comparison below
+    context.verify_mode = ssl.CERT_NONE  # exact leaf-certificate pinning is enforced below
 
     class Pinned(http.client.HTTPSConnection):
         def connect(self) -> None:
@@ -57,10 +59,19 @@ def open(request: Any, timeout: float) -> Any:  # noqa: A001
 
 def server_context(folder: Path | None = None) -> tuple[ssl.SSLContext, str]:
     """Create (once) this computer's key and certificate. Returns context and verification code."""
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.x509.oid import NameOID
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+    except ModuleNotFoundError as error:
+        if error.name == "cryptography" or (error.name or "").startswith("cryptography."):
+            raise RuntimeError(
+                "Thiếu thư viện cryptography nên WiCam chưa thể tạo chứng chỉ TLS để phát từ Windows. "
+                "Hãy chạy windows/install.bat hoặc cài bằng lệnh: "
+                f'"{sys.executable}" -m pip install "cryptography>=42"'
+            ) from error
+        raise
 
     folder = folder or Path.home() / ".wicam-tls"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)

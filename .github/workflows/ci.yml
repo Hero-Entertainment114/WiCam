@@ -62,12 +62,26 @@ jobs:
           gradle --version
           sdkmanager --list_installed
 
-      - name: Restore release signing key
+      - name: Restore and validate release signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
         run: |
+          set -euo pipefail
           if [[ -n "$KEYSTORE_BASE64" ]]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/wicam.jks"
+            for secret_name in KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              if [[ -z "${!secret_name:-}" ]]; then
+                echo "ERROR: KEYSTORE_BASE64 is set but ${secret_name} is missing." >&2
+                exit 1
+              fi
+            done
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/wicam.jks"
+            test -s "$RUNNER_TEMP/wicam.jks"
+            keytool -list -keystore "$RUNNER_TEMP/wicam.jks" \
+              -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
             echo "WICAM_KEYSTORE=$RUNNER_TEMP/wicam.jks" >> "$GITHUB_ENV"
           else
             echo "::warning::No KEYSTORE_BASE64 secret: building a debug APK only; no Release will be published."

@@ -1,106 +1,149 @@
-# WiCam 1.2.1 · USB Direct + Wi-Fi · OBS / Multi-app output
+# WiCam 1.6.3
 
-WiCam biến camera Android thành nguồn webcam qua USB ADB hoặc Wi-Fi nội bộ. Đường xuất webcam khuyến nghị là:
+**WiCam** biến điện thoại Android hoặc webcam/microphone của máy tính thành nguồn camera qua mạng nội bộ. Ứng dụng hỗ trợ **Wi-Fi**, **USB ADB**, xem trước trên Windows, truyền âm thanh và kết nối OBS.
 
-**WiCam Android → OBS Browser Source → OBS Virtual Camera → Discord / Zalo PC / TikTok LIVE Studio / Messenger web / Zoom / Meet / Teams**
+> Phiên bản trong source: `1.6.3` · `versionCode = 11` · `minSdk = 26` · `targetSdk = 35`.
 
-Project giữ nguyên `versionName = 1.2.1` trong đợt sửa hiệu năng này. Chưa tăng phiên bản vì vẫn cần GitHub Actions và thiết bị thật để xác nhận end-to-end.
+## Điểm mới và sửa lỗi trong source 1.6.3
 
-## Những điểm đã sửa trong source
+### Windows Desktop
 
-### Video mượt và ít trễ hơn
+- Làm mới giao diện theo hướng desktop studio: thanh thương hiệu/trạng thái, vùng cấu hình riêng, khu vực live preview rộng, thẻ số liệu và các nút thao tác có phân cấp rõ ràng. Tông tối, khoảng cách thoáng và màu nhấn teal lấy cảm hứng từ PhoneBox; đây là giao diện WiCam riêng, không phải bản sao từng pixel.
+- Tab **Gửi** được sắp xếp lại thành phần cấu hình, thông tin ghép nối và preview.
+- Khi thiếu `cryptography`, thao tác **Bắt đầu gửi** đưa ra hướng dẫn cài đặt cụ thể thay vì chỉ để lộ traceback `No module named 'cryptography'`.
+- `run.bat`, `send.bat`, `run.sh` và `send.sh` tự kiểm tra thư viện TLS trong virtual environment; nếu thiếu, chúng thử cài lại dependencies từ `requirements.txt` trước khi chạy.
+- Chạy `install.bat` sau khi cập nhật source để đồng bộ toàn bộ gói phụ thuộc. Trình chạy tự sửa dependency chỉ kiểm tra gói `cryptography`; các lỗi cài đặt khác vẫn cần chạy lại installer.
 
-- Android dùng `ResolutionSelector` để yêu cầu đúng hoặc gần nhất với preset 16:9, ưu tiên độ phân giải thấp hơn thay vì vô tình nhận một độ phân giải cao gây quá tải.
-- Preset mặc định: **480p / 24 FPS**. Có 360p24, 540p24, 720p24 và 1080p15 để chọn theo thiết bị.
-- Chế độ Adaptive Quality theo dõi thời gian JPEG encode; khi máy quá tải, WiCam giảm dần FPS hiệu dụng và JPEG quality, rồi tăng lại từng bước khi tải ổn định.
-- Điện thoại hiển thị FPS nguồn, thời gian encode và JPEG quality để người dùng nhận biết khi máy đang quá tải.
-- Chỉ JPEG-encode khi có ít nhất một HTTP video client thực sự nhận stream. Mở app nhưng chưa có PC/OBS nhận hình sẽ không tiêu hao CPU để mã hóa frame vô ích.
-- Dùng lại scratch buffers NV21 và `ByteArrayOutputStream` trên camera executor để giảm cấp phát bộ nhớ lặp lại từng frame.
-- Giữ `STRATEGY_KEEP_ONLY_LATEST`; không tích lũy hàng dài các frame cũ.
-- Windows đọc từng multipart JPEG trực tiếp thay vì `cv2.VideoCapture`, tránh hàng đợi FFmpeg ẩn. Chỉ giải mã những frame cần cho preview Tk, OBS nhận trực tiếp nguồn MJPEG ở tốc độ nguồn.
-- Windows preview mặc định 854×480 / 15 FPS để giảm tải cho CPU tích hợp; có thể tăng tới 30 FPS. OBS Browser Source vẫn nhận luồng gốc trực tiếp, không bị giới hạn theo preview.
-- OBS Browser Source tự yêu cầu lại stream sau khi kết nối MJPEG bị đóng, hỗ trợ phục hồi khi Wi-Fi chập chờn.
+### Android: giữ camera khi quay về màn hình chính
 
+- `StreamingService` là foreground service độc lập với Activity; `onStop()` không gọi `stopStreamingNow()`.
+- Khi Activity về nền, Preview Surface được tháo và camera graph chuyển sang **ImageAnalysis-only**. Như vậy CameraX không còn giữ một Preview use-case gắn với Surface của Activity đã bị hủy.
+- Khi mở WiCam lại, Preview use-case được gắn lại cùng ImageAnalysis.
+- Watchdog kiểm tra trạng thái camera khi có viewer video. Nếu không có frame mới trong thời gian giới hạn, service thử bind lại camera graph mà không dừng microphone hoặc máy chủ. Timestamp được chia sẻ an toàn giữa camera executor và main thread.
+- CameraX callback được kiểm tra `streaming` trước khi bind để tránh khởi tạo camera muộn sau khi người dùng đã dừng phát.
+- Đây là cơ chế phục hồi ở tầng ứng dụng. Hành vi nền vẫn phụ thuộc Android, quyền camera/microphone, chính sách pin và firmware của từng hãng; cần thử trên thiết bị thật.
 
-### Ghép đôi, giao diện và đo hiệu năng (đợt nâng cấp tiếp theo)
+### Mã hóa và tín hiệu
 
-- Chuyển việc tạo phiên ghép đôi sang một callback nguyên tử: xác định địa chỉ LAN, xác thực PIN một lần, xoay PIN và trả về ba URL trong cùng một thao tác. Loại bỏ hai callback riêng rẽ để tránh lệch trạng thái.
-- Windows kiểm tra `/health` trước để phân biệt lỗi mạng/firewall với lỗi PIN; Android trả health JSON không chứa token.
-- Windows xác thực cờ `paired=true`, kiểm tra host/cổng/endpoint và yêu cầu cả ba URL dùng cùng một access token.
-- Android hiển thị hướng dẫn rõ ngay dưới PIN; màn hình được đặt trong ScrollView và khung preview có chiều cao cố định để dùng được trên điện thoại màn hình thấp.
-- Bổ sung camera-input FPS bên cạnh FPS đã encode. Adaptive Quality giảm FPS/ JPEG khi thời gian encode vượt ngân sách hoặc FPS đầu ra thấp bất thường dù camera đầu vào vẫn đủ khung hình.
-- Bổ sung preset 720p30 và nâng chất lượng JPEG của các preset 540p/720p/1080p; giữ mặc định cân bằng 480p24.
+- Video, âm thanh, ghép đôi, session polling và tín hiệu đảo chiều `/session`/`/switch` đi qua **HTTPS/TLS**.
+- TLS yêu cầu tối thiểu **TLS 1.2**. Android dùng cặp khóa/chứng chỉ trong Android Keystore; Windows tạo chứng chỉ EC tự ký và lưu trong `~/.wicam-tls/`.
+- Trước khi gửi PIN hoặc token, hai thiết bị hiển thị mã đối chiếu từ SHA-256 của chứng chỉ. Windows pin chính xác DER certificate vừa được người dùng xác nhận; Android receiver cũng xác minh fingerprint khi đảo chiều.
+- PIN ghép đôi là mã dùng một lần, có thời hạn và giới hạn số lần thử. Sau khi ghép đôi, token phiên được trao qua TLS và dùng cho endpoint video/audio/control.
+- UDP discovery chỉ phát thông tin khám phá tối thiểu (tên thiết bị, IP, cổng và cờ yêu cầu ghép đôi). Discovery không chứa PIN, session token hay nội dung media. PIN không được gửi qua UDP.
+- OBS relay trên Windows chỉ bind `127.0.0.1` vì Browser Source cục bộ không cần phơi endpoint relay ra LAN. Luồng giữa điện thoại và WiCam vẫn được mã hóa; relay loopback trên cùng máy là HTTP.
+- Android tắt `usesCleartextTraffic` cho các kết nối ứng dụng. Server vẫn có thể trả redirect cho client nhập nhầm `http://`; nội dung video/audio không được phục vụ qua HTTP.
 
-### Giữ kết nối khi đưa Android về màn hình chính
+## Kiến trúc
 
-- Camera chạy trong `LifecycleService` dạng foreground service; Activity không dừng service khi `onStop`.
-- `onStop` chỉ tháo Surface preview. Không gọi `unbindAll()` hoặc bind lại toàn bộ camera mỗi lần về Home.
-- Khi Activity quay lại, Preview surface được gắn lại vào use-case đang có; chỉ bind lại nếu Preview trước đó chưa được đưa vào camera graph.
-- Giữ CPU WakeLock và Wi-Fi high-performance lock trong lúc phát; nhả cả hai khi dừng.
-- OBS Browser Source có cơ chế retry nếu TCP/MJPEG bị ngắt.
-- Android/OEM vẫn có thể kill tiến trình vì quản lý pin riêng. Nếu xảy ra, đặt WiCam thành Battery usage: Unrestricted/Don't optimize. Không force-stop ứng dụng. Trên Android 14+, camera foreground service phải được khởi chạy khi Activity đang hiển thị và đã cấp quyền Camera.
-
-### Đầu ra nhiều ứng dụng
-
-- Không dùng `pyvirtualcam` để ghi thẳng vào OBS Virtual Camera. OBS Virtual Camera là đầu ra do OBS quản lý; không nên mở nó đồng thời theo hai hướng.
-- Windows receiver sao chép URL trang Browser Source. Thêm URL đó vào OBS bằng **Sources → + → Browser**, sau đó nhấn **Start Virtual Camera**.
-- Các ứng dụng Windows có bộ chọn webcam có thể chọn `OBS Virtual Camera`. Độ tương thích của Zalo/Messenger tùy phiên bản app; TikTok LIVE Manager hỗ trợ OBS Virtual Camera. Xem `OBS-SETUP.md`.
-- Microphone điện thoại dùng PCM16 mono với sample rate tự chọn theo thiết bị: ưu tiên 48 kHz, dự phòng 44.1/32/16 kHz. Windows đọc sample rate từ HTTP header thay vì giả định 16 kHz.
-- Audio history được giới hạn khoảng 240 ms để không tích lũy âm thanh cũ khi PC chậm.
-- Microphone điện thoại vẫn dùng đường riêng qua VB-CABLE: WiCam Windows phát ra `CABLE Input`, ứng dụng họp/chat chọn `CABLE Output` làm microphone.
-
-### Giữ nguyên các lỗi cũ đã sửa
-
-- Kotlin JVM target dùng `compilerOptions` (JVM 17), không quay lại `kotlinOptions`.
-- SDK workflow dùng `android-actions/setup-android@v4`; chỉ cài platform/build-tools cụ thể, không yêu cầu package `tools` đã lỗi.
-- Xin quyền Android qua `ActivityResultContracts.RequestMultiplePermissions`, không dùng callback override cũ.
-- `StreamingService.startMicrophone()` kiểm tra trực tiếp `RECORD_AUDIO` trước khi tạo `AudioRecord`, đồng thời xử lý `SecurityException` và giải phóng recorder.
-- Windows audio tự reconnect nếu microphone bị tắt/bật hoặc mạng mất.
-- MJPEG parser giới hạn dung lượng frame, kiểm tra `Content-Length`, xử lý stream bị cắt; worker video dùng cancellation token riêng cho từng phiên.
-- Pairing PIN một lần, hết hạn và có giới hạn thử lại; sau khi ghép đôi thành công, điện thoại tự xoay PIN mới cho phiên tiếp theo. Windows xác thực PIN trong worker thread, kiểm tra các endpoint trả về phải cùng host/cổng với điện thoại đã tìm thấy, và báo rõ thành công/thất bại.
-- URL OBS Browser Source được trả về trực tiếp trong kết quả pair; Windows không còn tự suy đoán endpoint từ URL video.
-- Windows hiển thị FPS/bitrate nhận thực tế và dùng preview queue một frame để bỏ frame cũ thay vì làm chậm luồng mới.
-
-## Build
-
-Yêu cầu Android: JDK 17, Android SDK Platform 36, Build Tools 36.0.0, Gradle 8.13. Mở thư mục `android` trong Android Studio hoặc push lên GitHub để chạy `.github/workflows/ci.yml`.
-
-Windows: vào `windows`, chạy `install.bat`, sau đó `run.bat`.
-
-## Kiểm thử đã thực hiện tại môi trường hiện tại
-
-```bash
-python -m compileall -q windows
-python -m pytest -q windows/tests
+```text
+Android camera + microphone
+        │
+        ├── USB ADB port-forward ─┐
+        └── Wi-Fi LAN ────────────┤
+                                  ▼
+                         TLS + one-time PIN
+                                  │
+                           WiCam Windows
+                                  │
+              ┌───────────────────┴──────────────────┐
+              ▼                                      ▼
+      Live preview / audio                    OBS Browser Source
+                                                     │
+                                              OBS Virtual Camera
+                                                     │
+                                      Discord / Zoom / Meet / Teams...
 ```
 
-Kết quả: **51 tests passed**. Đã kiểm tra cú pháp YAML workflow, parse Android XML và các regression sentinel cho lỗi đã sửa trước đây. Không có Android SDK/Gradle hoặc thiết bị Android/OBS trong môi trường này, nên chưa thể xác nhận Kotlin compile, Android Lint, phát camera khi khóa màn hình, hay OBS Virtual Camera end-to-end. Chỉ coi bản này là source candidate cho tới khi GitHub CI và thử nghiệm thiết bị thật đều đạt.
+WiCam không ghi trực tiếp vào OBS Virtual Camera bằng `pyvirtualcam`. OBS quản lý thiết bị ảo của chính OBS: thêm Browser Source bằng URL WiCam, rồi nhấn **Start Virtual Camera**.
 
-## USB Direct Mode (ADB port forwarding)
+## Android
 
-WiCam supports an optional USB transport alongside the existing Wi-Fi transport. The Android server still listens on its existing local TCP port `8765`; Windows first requests a stable host port `8765` using `--no-rebind`, then falls back to ADB's `tcp:0` allocator if that port is already occupied. It forwards the selected host port to the phone's `tcp:8765`.
+### Quyền và chạy nền
 
-### Requirements
+- Camera là quyền bắt buộc để phát hình.
+- Microphone và thông báo là quyền tùy chọn; từ chối microphone không ngăn camera chạy.
+- Hãy bắt đầu phát khi Activity đang hiển thị. Android 14+ giới hạn việc khởi chạy camera foreground service từ nền.
+- Muốn giữ phát ổn định khi đưa app về Home, cho phép WiCam chạy nền/không tối ưu pin nếu hệ điều hành của máy có chính sách giới hạn mạnh.
+- Không dùng **Force stop** nếu muốn phiên phát tiếp tục. Force stop chủ động dừng ứng dụng và service.
 
-1. Install the official Android SDK Platform-Tools on Windows: https://developer.android.com/tools/releases/platform-tools
-2. Enable Developer options and USB debugging on the Android phone.
-3. Connect a USB data cable, unlock the phone, and accept the computer's RSA authorization prompt.
-4. Start WiCam Android and press Start Streaming before pairing from Windows.
+### Chất lượng
 
-WiCam Windows discovers physical USB ADB devices and first requests the stable mapping `adb forward --no-rebind tcp:8765 tcp:8765`. If the PC port `8765` is already occupied, it falls back to ADB `tcp:0` allocation and pairs through `http://127.0.0.1:<allocated-port>`; otherwise the URL is `http://127.0.0.1:8765`. The Android pairing response uses the validated request Host header, so the returned video/audio/OBS URLs stay on the USB tunnel instead of incorrectly pointing at a Wi-Fi IP. The stable-port preference also keeps the OBS Browser Source URL consistent across normal reconnects. On disconnect or application exit, WiCam removes only the exact forwarding it created. It does not enable TCP/IP debugging or run `adb forward --remove-all`.
+Các preset hiện có: 480p24, 360p24, 540p24, 720p24, 720p30 và 1080p20. Adaptive Quality có thể tự giảm FPS/JPEG quality khi encode quá tải. Windows preview mặc định 854×480/15 FPS; việc này không giới hạn luồng gốc OBS.
 
-### Connection modes
+## Windows
 
-- **Auto (USB first):** finds USB ADB devices first, then Wi-Fi devices.
-- **USB · ADB:** only scans physical USB ADB devices. It does not require the phone and PC to share Wi-Fi.
-- **Wi-Fi:** retains the original UDP discovery flow.
+### Cài đặt
 
-If an ADB device is shown as `unauthorized`, unlock the phone and accept the RSA prompt, then search again. If ADB is not found, add the SDK `platform-tools` folder to PATH or set `WICAM_ADB_PATH` to the full `adb.exe` path.
+Yêu cầu Python 3.10+ và Internet lần đầu để cài dependencies.
 
-ADB port-forwarding reference: https://developer.android.com/tools/adb#forwardports
+1. Giải nén source.
+2. Chạy `windows/install.bat`.
+3. Chạy `windows/run.bat`.
 
-## Update check and refreshed interface
-See `AUTO-UPDATE-AND-UI.md`. Windows can check the latest GitHub Release and open its official page after confirmation. Android's update button opens the Releases page; installation remains user-confirmed by Android.
+Dependencies chính: OpenCV, NumPy, Pillow, SoundDevice và `cryptography`. Nếu nhấn **Gửi** mà máy thiếu `cryptography`, launcher sẽ thử cài lại gói từ requirements. Nếu tự chạy `pc_client.py` trực tiếp, dùng lệnh:
 
-### Automatic APK publishing
-Every successful push to `main` or `master` runs the Android build, Android unit tests/lint, and Windows receiver checks. When all checks pass, GitHub Actions creates or updates the Release matching `versionName` in `android/app/build.gradle.kts`, uploads `WiCam.apk` plus `SHA256SUMS.txt`, and moves the matching `vX.Y.Z` tag to the validated commit. Pull requests do not publish. The same version Release is intentionally a rolling build while that version is under development; increase `versionName` only when the next app version is ready.
+```powershell
+cd windows
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### Gửi webcam từ Windows
+
+Mở tab **Gửi**, chọn camera và bật microphone nếu cần, sau đó nhấn **Bắt đầu gửi**. Trên thiết bị nhận, mở WiCam, nhập IP/PIN và xác nhận mã bảo mật. Chứng chỉ được giữ tại `~/.wicam-tls/`; xóa thư mục này sẽ tạo identity TLS mới và cần xác minh mã mới ở đầu bên kia.
+
+### Nhận camera Android
+
+1. Mở WiCam trên Android và bắt đầu phát.
+2. Chọn **Tự động (USB ưu tiên)**, **USB · ADB** hoặc **Wi-Fi**.
+3. Nhập PIN 6 số hiện trên điện thoại.
+4. So sánh mã bảo mật hiển thị ở cả hai thiết bị trước khi xác nhận.
+5. Chọn thiết bị âm thanh đầu ra nếu muốn nghe microphone điện thoại trên PC.
+
+USB ADB yêu cầu bật USB debugging và chấp nhận RSA authorization trên điện thoại. Windows ưu tiên giữ cổng ổn định bằng `adb forward --no-rebind tcp:8765 tcp:8765`; nếu cổng đó đã được dùng, WiCam chuyển sang cổng cục bộ động với `adb forward tcp:0 tcp:8765`. Khi ngắt kết nối, chỉ forwarding do WiCam tạo mới bị gỡ, không chạy `adb forward --remove-all`.
+
+## OBS
+
+1. Ghép đôi điện thoại trong WiCam Windows.
+2. Nhấn **Sao chép URL OBS**.
+3. Trong OBS, chọn **Sources → + → Browser**, dán URL.
+4. Chọn kích thước canvas phù hợp và nhấn **Start Virtual Camera**.
+5. Trong Discord/Zoom/Meet, chọn **OBS Virtual Camera**.
+
+Xem thêm [`OBS-SETUP.md`](OBS-SETUP.md).
+
+## Bảo mật và lưu ý
+
+- Chỉ dùng trên mạng/thiết bị bạn kiểm soát. Không gửi PIN hoặc token cho người khác.
+- Mã bảo mật cần được đối chiếu trực tiếp; không chấp nhận chứng chỉ lạ chỉ vì máy báo kết nối thành công.
+- Session token xuất hiện trong URL nội bộ và được bảo vệ bằng TLS. Không đăng URL có token lên nơi công khai hoặc chia sẻ screenshot chứa URL đó.
+- Discovery UDP là broadcast nội mạng, không truyền dữ liệu media hay thông tin ghép đôi bí mật.
+- Nếu chứng chỉ trên một thiết bị thay đổi ngoài ý muốn, hủy kết nối và ghép đôi lại sau khi xác minh thiết bị.
+
+## Build Android
+
+Yêu cầu: JDK 17, Android SDK Platform 36, Build Tools 36.0.0 và Gradle 8.13. Android project dùng Android Gradle Plugin 8.13.2 và Kotlin 2.3.10.
+
+```bash
+gradle --project-dir android :app:assembleDebug
+gradle --project-dir android :app:testDebugUnitTest
+gradle --project-dir android :app:lintDebug
+```
+
+Workflow `.github/workflows/ci.yml` chạy build, unit tests, lint và matrix kiểm thử Python trên Windows/macOS/Linux. Trước khi build release, workflow kiểm tra đủ bốn secrets ký APK (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) và xác minh keystore/alias bằng `keytool`. Nếu không cấu hình keystore, workflow chỉ tạo APK artifact debug và không phát hành Release; điều này tránh đẩy APK debug ký bằng khóa tạm thời không thể cập nhật ổn định.
+
+## Kiểm thử
+
+```bash
+cd windows
+python -m compileall -q .
+python -m pytest -q tests
+```
+
+Bộ test Python bao gồm TLS pinning/ghép đôi/video/audio, MJPEG parser, USB ADB, kiểm tra source regression, trình cập nhật và release workflow. Source hiện đã chạy qua 91 test Windows/Python trong môi trường chỉnh sửa.
+
+**Giới hạn xác nhận:** môi trường chỉnh sửa source không có Android SDK/Gradle, không có thiết bị Android, Windows desktop session hoặc OBS. Vì vậy có thể xác nhận cú pháp Python, test Python, YAML/XML và cấu trúc source; chưa thể tuyên bố APK đã build thành công hoặc xác nhận camera nền/USB/Wi-Fi/mic/OBS chạy hoàn hảo trên phần cứng. Cần GitHub Actions và thử nghiệm thiết bị thật trước khi gọi đây là bản phát hành ổn định.
+
+## Repository
+
+- GitHub: https://github.com/Hero-Entertainment114/WiCam
+- Releases: https://github.com/Hero-Entertainment114/WiCam/releases
