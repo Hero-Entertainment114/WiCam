@@ -17,6 +17,11 @@ import android.view.Gravity
 import android.view.Surface
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.app.AlertDialog
+import android.hardware.display.DisplayManager
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -27,6 +32,16 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
+    private companion object {
+        val BG = 0xFF0B0F14.toInt()
+        val CARD = 0xFF151C26.toInt()
+        val TILE = 0xFF222C3A.toInt()
+        val ON = 0xFF1F6F5B.toInt()
+        val DANGER = 0xFF9B3B48.toInt()
+        val TEXT = 0xFFF2F5F8.toInt()
+        val MUTED = 0xFF93A3B8.toInt()
+        val ACCENT = 0xFF6EE7C0.toInt()
+    }
     private data class VideoPreset(val width: Int, val height: Int, val fps: Int, val jpegQuality: Int, val label: String)
     private val videoPresets = listOf(
         VideoPreset(854, 480, 24, 76, "480p · 24 FPS · Cân bằng"),
@@ -46,21 +61,26 @@ class MainActivity : ComponentActivity() {
     private lateinit var lensButton: Button
     private lateinit var qualityButton: Button
     private lateinit var streamButton: Button
-    private lateinit var pairingButton: Button
-    private lateinit var updateButton: Button
+    private lateinit var torchButton: Button
+    private lateinit var liveBadge: TextView
+    private lateinit var zoomBar: SeekBar
+    private lateinit var updater: Updater
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            streamingService?.setTargetRotation(previewView.display?.rotation ?: return)
+        }
+    }
     private var streamingService: StreamingService? = null
     private var isBound = false
-    private var useFrontCamera = false
     private var micEnabled = false
     private var currentPresetIndex = 0
     private var adaptiveQualityEnabled = true
     private val uiHandler = Handler(Looper.getMainLooper())
     private val statsRunnable = object : Runnable {
         override fun run() {
-            streamingService?.let { service ->
-                performanceView.text = service.performanceSummary()
-                updatePairingDisplay(service)
-            }
+            render()
             uiHandler.postDelayed(this, 1000L)
         }
     }
@@ -94,172 +114,165 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        currentPresetIndex = getPreferences(MODE_PRIVATE).getInt("quality_index_v2", 0).coerceIn(videoPresets.indices)
+        currentPresetIndex = settings().getInt("quality", 0).coerceIn(videoPresets.indices)
+        adaptiveQualityEnabled = settings().getBoolean("adaptive", true)
+        updater = Updater(this)
         buildUi()
+        getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, uiHandler)
+        if (savedInstanceState == null) updater.check(manual = false)
         ensurePermissionsAndStart()
     }
 
     private fun buildUi() {
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            setBackgroundColor(0xFF10151D.toInt())
+            setBackgroundColor(BG)
             isVerticalScrollBarEnabled = false
+            clipToPadding = false
         }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(18))
-            setBackgroundColor(0xFF10151D.toInt())
+        // Android 15 draws edge-to-edge: keep content clear of system bars and cutouts.
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
-        scroll.addView(root, android.view.ViewGroup.LayoutParams(-1, -2))
-        val heading = TextView(this).apply {
-            text = "WiCam"
-            textSize = 25f
-            setTextColor(0xFFF4F7FA.toInt())
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        root.addView(heading, LinearLayout.LayoutParams(-1, dp(38)))
-        val subtitle = TextView(this).apply {
-            text = "Webcam Wi-Fi / USB ADB · giữ phát khi thu nhỏ · dùng OBS cho nhiều ứng dụng"
-            textSize = 13f
-            setTextColor(0xFFABB6C4.toInt())
-        }
-        root.addView(subtitle, LinearLayout.LayoutParams(-1, dp(34)))
+        val root = column().apply { setPadding(dp(14), dp(12), dp(14), dp(18)) }
+        scroll.addView(root)
 
-        val section = TextView(this).apply {
-            text = "CAMERA STUDIO  /  LIVE CONNECTION"
-            textSize = 10f; letterSpacing = 0.12f
-            setTextColor(0xFF7E9AB5.toInt())
-            setPadding(0, dp(8), 0, dp(4))
+        val header = row()
+        header.addView(label("WiCam", 26f, TEXT, true), LinearLayout.LayoutParams(0, -2, 1f))
+        liveBadge = label("● OFF", 12f, MUTED, true).apply {
+            background = card(CARD, 20); setPadding(dp(12), dp(6), dp(12), dp(6))
         }
-        root.addView(section, LinearLayout.LayoutParams(-1, dp(28)))
+        header.addView(liveBadge)
+        root.addView(header)
+        statusView = label("Đang khởi tạo...", 13f, MUTED)
+        root.addView(statusView, spaced(6))
 
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-            background = roundedCard(0xFF070B12.toInt(), dp(18))
+            scaleType = PreviewView.ScaleType.FIT_CENTER
+            background = card(0xFF000000.toInt(), 20)
             clipToOutline = true
         }
-        root.addView(previewView, LinearLayout.LayoutParams(-1, dp(230)).apply {
-            topMargin = dp(8); bottomMargin = dp(12)
-        })
+        val previewHeight = minOf(resources.displayMetrics.heightPixels * 6 / 10, dp(250))
+        root.addView(previewView, LinearLayout.LayoutParams(-1, previewHeight).apply { topMargin = dp(10) })
+        root.addView(SeekBar(this).apply {
+            max = 100
+            contentDescription = "Thu phóng"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                    if (fromUser) streamingService?.setZoom(value / 100f)
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStopTrackingTouch(bar: SeekBar?) {}
+            })
+            zoomBar = this
+        }, spaced(8))
+        performanceView = label("", 11f, MUTED).apply { gravity = Gravity.CENTER }
+        root.addView(performanceView, spaced(2))
 
-        statusView = TextView(this).apply {
-            text = "Đang khởi tạo..."
-            textSize = 14f
-            setTextColor(0xFF70D6B5.toInt())
+        streamButton = tile("Bắt đầu phát") { toggleStreaming() }
+        micButton = tile("Bật microphone") { toggleMicrophone() }
+        lensButton = tile("Camera sau") {
+            streamingService?.let { it.switchCamera(); zoomBar.progress = 0; render() }
         }
-        root.addView(statusView, LinearLayout.LayoutParams(-1, dp(28)))
-
-        val pairingCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = roundedCard(0xFF172536.toInt(), dp(18))
-            elevation = dp(2).toFloat()
+        torchButton = tile("Đèn flash") {
+            val service = streamingService ?: return@tile
+            if (!service.setTorch(!service.isTorchOn)) toast("Camera này không có đèn flash.")
+            render()
         }
-        TextView(this).apply {
-            text = "GHÉP ĐÔI AN TOÀN · NHẬP PIN NÀY TRÊN WINDOWS"
-            textSize = 10f
-            setTextColor(0xFF9FB1C5.toInt())
-        }.also { pairingCard.addView(it) }
-        pairingCodeView = TextView(this).apply {
-            text = "------"
-            textSize = 30f
-            letterSpacing = 0.24f
-            gravity = Gravity.CENTER
-            setTextColor(0xFF79E0C0.toInt())
-            typeface = android.graphics.Typeface.MONOSPACE
-            setPadding(0, dp(2), 0, dp(2))
-        }
-        pairingCard.addView(pairingCodeView, LinearLayout.LayoutParams(-1, dp(48)))
-        TextView(this).apply {
-            text = "Trên WiCam PC, chọn USB ADB hoặc Wi-Fi, nhập 6 số này rồi nhấn Ghép đôi. PIN chỉ dùng một lần."
-            textSize = 10f
-            setTextColor(0xFF9FB1C5.toInt())
-            gravity = Gravity.CENTER
-        }.also { pairingCard.addView(it, LinearLayout.LayoutParams(-1, dp(34))) }
-        addressView = TextView(this).apply {
-            text = "Đang kiểm tra địa chỉ mạng..."
-            textSize = 11f
-            gravity = Gravity.CENTER
-            setTextColor(0xFFBAC7D5.toInt())
-        }
-        pairingCard.addView(addressView, LinearLayout.LayoutParams(-1, dp(20)))
-        val pairingActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val copyPinButton = makeButton("Sao chép PIN", 0xFF34445A.toInt()) { copyPairingCode() }
-        pairingButton = makeButton("Tạo PIN mới", 0xFF34445A.toInt()) {
-            val code = streamingService?.renewPairingCode()
-            if (code != null) {
-                updateUiFromService()
-                Toast.makeText(this, "Đã tạo PIN mới.", Toast.LENGTH_SHORT).show()
-            } else Toast.makeText(this, "Dịch vụ chưa sẵn sàng.", Toast.LENGTH_SHORT).show()
-        }
-        pairingActions.addView(copyPinButton, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
-        pairingActions.addView(pairingButton, LinearLayout.LayoutParams(0, dp(38), 1f).apply { leftMargin = dp(4) })
-        pairingCard.addView(pairingActions)
-        root.addView(pairingCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(8) })
-
-        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        streamButton = makeButton("Dừng phát", 0xFF8B3E48.toInt()) { toggleStreaming() }
-        lensButton = makeButton("Đổi camera", 0xFF34445A.toInt()) {
-            streamingService?.switchCamera()
-            useFrontCamera = !useFrontCamera
-            lensButton.text = if (useFrontCamera) "Camera trước" else "Camera sau"
-        }
-        micButton = makeButton("Tắt microphone", 0xFF277C68.toInt()) { toggleMicrophone() }
-        val copyButton = makeButton("URL cho OBS", 0xFF34445A.toInt()) { copyUrl() }
-        buttons.addView(streamButton, LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(4) })
-        buttons.addView(lensButton, LinearLayout.LayoutParams(0, dp(46), 1f).apply { leftMargin = dp(4); rightMargin = dp(4) })
-        buttons.addView(micButton, LinearLayout.LayoutParams(0, dp(46), 1f).apply { leftMargin = dp(4); rightMargin = dp(4) })
-        buttons.addView(copyButton, LinearLayout.LayoutParams(0, dp(46), 1f).apply { leftMargin = dp(4) })
-        root.addView(buttons, LinearLayout.LayoutParams(-1, dp(46)))
-        qualityButton = makeButton("Chất lượng: ${videoPresets[currentPresetIndex].label}", 0xFF277C68.toInt()) {
-            currentPresetIndex = (currentPresetIndex + 1) % videoPresets.size
-            getPreferences(MODE_PRIVATE).edit().putInt("quality_index_v2", currentPresetIndex).apply()
-            applyVideoPreset()
-            qualityButton.text = "Chất lượng: ${videoPresets[currentPresetIndex].label}"
-            statusView.text = "Đã đổi chất lượng phát từ điện thoại."
-        }
-        root.addView(qualityButton, LinearLayout.LayoutParams(-1, dp(42)).apply { topMargin = dp(5) })
-        adaptiveButton = makeButton("Tự tối ưu chất lượng: BẬT", 0xFF277C68.toInt()) {
+        qualityButton = tile("Chất lượng") { chooseQuality() }
+        adaptiveButton = tile("Tự tối ưu") {
             adaptiveQualityEnabled = !adaptiveQualityEnabled
+            settings().edit().putBoolean("adaptive", adaptiveQualityEnabled).apply()
             streamingService?.setAdaptiveQualityEnabled(adaptiveQualityEnabled)
-            adaptiveButton.text = if (adaptiveQualityEnabled) "Tự tối ưu chất lượng: BẬT" else "Tự tối ưu chất lượng: TẮT"
-            statusView.text = if (adaptiveQualityEnabled) "WiCam sẽ tự giảm/tăng JPEG khi máy quá tải." else "Đang giữ chất lượng JPEG đã chọn."
+            render()
         }
-        root.addView(adaptiveButton, LinearLayout.LayoutParams(-1, dp(38)).apply { topMargin = dp(5) })
-        performanceView = TextView(this).apply {
-            text = "Nguồn -- FPS · encode -- ms · JPEG --%"
-            textSize = 10f
-            setTextColor(0xFF9FB1C5.toInt())
-            gravity = Gravity.CENTER
-        }
-        root.addView(performanceView, LinearLayout.LayoutParams(-1, dp(30)))
+        listOf(streamButton to micButton, lensButton to torchButton, qualityButton to adaptiveButton)
+            .forEach { (left, right) -> root.addView(pair(left, right), spaced(8)) }
 
-        updateButton = makeButton("Kiểm tra bản cập nhật", 0xFF243B52.toInt()) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/Hero-Entertainment114/WiCam/releases/latest"))
-                startActivity(intent)
-            } catch (_: Exception) {
-                Toast.makeText(this, "Không thể mở trang cập nhật.", Toast.LENGTH_SHORT).show()
-            }
+        val pairing = column().apply { background = card(CARD, 20); setPadding(dp(14), dp(12), dp(14), dp(12)) }
+        pairing.addView(label("GHÉP ĐÔI AN TOÀN", 11f, MUTED, true))
+        pairingCodeView = label("------", 34f, ACCENT, true).apply {
+            typeface = android.graphics.Typeface.MONOSPACE; gravity = Gravity.CENTER; letterSpacing = 0.2f
         }
-        root.addView(updateButton, LinearLayout.LayoutParams(-1, dp(42)).apply { topMargin = dp(8) })
+        pairing.addView(pairingCodeView, spaced(4))
+        pairing.addView(label("Trên WiCam PC, chọn USB ADB hoặc Wi-Fi, nhập 6 số này rồi nhấn Ghép đôi. PIN chỉ dùng một lần.", 12f, MUTED))
+        addressView = label("Đang kiểm tra địa chỉ mạng...", 12f, TEXT)
+        pairing.addView(addressView, spaced(6))
+        pairing.addView(pair(
+            tile("Sao chép PIN") { copyPairingCode() },
+            tile("Tạo PIN mới") {
+                if (streamingService?.renewPairingCode() != null) render() else toast("Dịch vụ chưa sẵn sàng.")
+            }), spaced(8))
+        pairing.addView(tile("Sao chép URL cho OBS") { copyUrl() }, spaced(8))
+        root.addView(pairing, spaced(12))
+
+        root.addView(tile("Kiểm tra cập nhật · v${BuildConfig.VERSION_NAME}") { updater.check(manual = true) }, spaced(12))
         setContentView(scroll)
     }
 
-    private fun makeButton(label: String, color: Int, action: () -> Unit): Button = Button(this).apply {
-        text = label; textSize = 10f; isAllCaps = false
-        setTextColor(0xFFFFFFFF.toInt())
-        backgroundTintList = android.content.res.ColorStateList.valueOf(color)
-        setOnClickListener { action() }
+    private fun chooseQuality() {
+        AlertDialog.Builder(this)
+            .setTitle("Chất lượng phát")
+            .setSingleChoiceItems(videoPresets.map { it.label }.toTypedArray(), currentPresetIndex) { dialog, index ->
+                currentPresetIndex = index
+                settings().edit().putInt("quality", index).apply()
+                applyVideoPreset()
+                render()
+                dialog.dismiss()
+            }.show()
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    /** Single place that mirrors service state into the UI, including stops from the notification. */
+    private fun render() {
+        val service = streamingService ?: return
+        val live = service.isStreaming
+        liveBadge.text = if (live) "● LIVE" else "● OFF"
+        liveBadge.setTextColor(if (live) ACCENT else MUTED)
+        performanceView.text = if (live) service.performanceSummary() else ""
+        streamButton.text = if (live) "■ Dừng phát" else "▶ Bắt đầu phát"
+        paint(streamButton, if (live) DANGER else ON)
+        micEnabled = service.isMicEnabled
+        micButton.text = if (micEnabled) "Tắt microphone" else "Bật microphone"
+        paint(micButton, if (micEnabled) ON else CARD)
+        lensButton.text = if (service.isFrontCamera) "Camera trước" else "Camera sau"
+        torchButton.text = if (service.isTorchOn) "Đèn flash: BẬT" else "Đèn flash: TẮT"
+        paint(torchButton, if (service.isTorchOn) ON else CARD)
+        qualityButton.text = videoPresets[currentPresetIndex].label
+        adaptiveButton.text = if (adaptiveQualityEnabled) "Tự tối ưu: BẬT" else "Tự tối ưu: TẮT"
+        paint(adaptiveButton, if (adaptiveQualityEnabled) ON else CARD)
+        statusView.text = when {
+            !live -> "Đang dừng. Nhấn Bắt đầu phát để kết nối lại."
+            micEnabled -> "Microphone đang truyền qua Wi-Fi hoặc USB ADB."
+            service.videoUrl.isNotBlank() -> "Đang phát · kết nối qua Wi-Fi hoặc USB ADB."
+            else -> "Đang phát · USB ADB vẫn dùng được dù không có Wi-Fi."
+        }
+        updatePairingDisplay(service)
+    }
 
-    private fun roundedCard(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = radius.toFloat()
-        setStroke(dp(1), 0xFF293B50.toInt())
+    private fun settings() = getSharedPreferences("wicam", MODE_PRIVATE)
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+    private fun spaced(top: Int) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+    private fun card(color: Int, radius: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    private fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+        text = value; textSize = size; setTextColor(color)
+        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+    }
+    private fun paint(button: Button, color: Int) { button.background = card(color, 16) }
+    private fun tile(value: String, action: () -> Unit) = Button(this).apply {
+        text = value; textSize = 13f; isAllCaps = false; setTextColor(TEXT)
+        minHeight = dp(52); stateListAnimator = null
+        paint(this, TILE)
+        setOnClickListener { action() }
+    }
+    private fun pair(left: Button, right: Button) = row().apply {
+        addView(left, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(4) })
+        addView(right, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(4) })
     }
 
     private fun ensurePermissionsAndStart() {
@@ -356,7 +369,6 @@ class MainActivity : ComponentActivity() {
     private fun startStreamingService() {
         val intent = Intent(this, StreamingService::class.java)
             .setAction(StreamingService.ACTION_START)
-            .putExtra(StreamingService.EXTRA_FRONT_CAMERA, useFrontCamera)
         try {
             ContextCompat.startForegroundService(this, intent)
             if (!isBound) isBound = bindService(intent, connection, Context.BIND_AUTO_CREATE)
@@ -377,13 +389,10 @@ class MainActivity : ComponentActivity() {
         val service = streamingService
         if (service?.isStreaming == true) {
             service.stopStreamingNow()
-            micEnabled = false
-            micButton.text = "Bật microphone"
-            streamButton.text = "Bắt đầu phát"
-            statusView.text = "Đã dừng phát. Nhấn Bắt đầu phát để mở lại camera."
         } else {
-            startStreamingService()
+            ensurePermissionsAndStart()
         }
+        render()
     }
 
     private fun applyVideoPreset() {
@@ -402,12 +411,14 @@ class MainActivity : ComponentActivity() {
         }
         val currentlyEnabled = service.isMicEnabled
         if (!currentlyEnabled && !hasMicrophonePermission()) {
+            settings().edit().putBoolean("mic", true).apply()
             enableMicAfterPermission = true
             micEnableRetryCount = 0
             permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
             return
         }
         val next = !currentlyEnabled
+        settings().edit().putBoolean("mic", next).apply()
         if (service.setMicEnabled(next)) {
             micEnabled = next
             micButton.text = if (micEnabled) "Tắt microphone" else "Bật microphone"
@@ -450,21 +461,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateUiFromService() {
-        val service = streamingService ?: return
-        val url = service.videoUrl
-        updatePairingDisplay(service)
-        performanceView.text = service.performanceSummary()
-        adaptiveButton.text = if (adaptiveQualityEnabled) "Tự tối ưu chất lượng: BẬT" else "Tự tối ưu chất lượng: TẮT"
-        service.setAdaptiveQualityEnabled(adaptiveQualityEnabled)
-        micEnabled = service.isMicEnabled
-        micButton.text = if (micEnabled) "Tắt microphone" else "Bật microphone"
-        qualityButton.text = "Chất lượng: ${videoPresets[currentPresetIndex].label}"
-        streamButton.text = if (service.isStreaming) "Dừng phát" else "Bắt đầu phát"
-        statusView.text = when {
-            service.isStreaming && url.isNotBlank() -> "Máy chủ đang phát · có thể kết nối qua Wi-Fi hoặc USB ADB."
-            service.isStreaming -> "Máy chủ đang phát · USB ADB vẫn dùng được dù không có Wi-Fi."
-            else -> "Đang dừng. Nhấn Bắt đầu phát để kết nối lại."
-        }
+        streamingService?.setAdaptiveQualityEnabled(adaptiveQualityEnabled)
+        render()
+    }
+
+    override fun onDestroy() {
+        getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
+        super.onDestroy()
     }
 
     override fun onStart() {

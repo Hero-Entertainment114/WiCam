@@ -28,6 +28,8 @@ jobs:
     name: Build Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.package_apk.outputs.signed }}
     permissions:
       contents: read
     steps:
@@ -60,19 +62,36 @@ jobs:
           gradle --version
           sdkmanager --list_installed
 
+      - name: Restore release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/wicam.jks"
+            echo "WICAM_KEYSTORE=$RUNNER_TEMP/wicam.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No KEYSTORE_BASE64 secret: building a debug APK only; no Release will be published."
+          fi
+
       # Build and package first. The absolute artifact path is intentional:
       # upload-artifact resolves paths from GITHUB_WORKSPACE, not run.working-directory.
-      - name: Build and verify debug APK exists
+      - name: Build and verify APK exists
         id: package_apk
+        env:
+          WICAM_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          WICAM_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          WICAM_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          gradle --project-dir android --no-daemon --stacktrace \
-            --warning-mode all :app:assembleDebug
+          if [[ -n "${WICAM_KEYSTORE:-}" ]]; then VARIANT=release; TASK=:app:assembleRelease; SIGNED=true
+          else VARIANT=debug; TASK=:app:assembleDebug; SIGNED=false; fi
+          gradle --project-dir android --no-daemon --stacktrace --warning-mode all "$TASK"
+          echo "signed=${SIGNED}" >> "$GITHUB_OUTPUT"
 
-          APK_SOURCE="${GITHUB_WORKSPACE}/android/app/build/outputs/apk/debug/app-debug.apk"
+          APK_SOURCE="${GITHUB_WORKSPACE}/android/app/build/outputs/apk/${VARIANT}/app-${VARIANT}.apk"
           if [[ ! -s "$APK_SOURCE" ]]; then
-            echo "ERROR: Gradle succeeded but app-debug.apk is missing or empty." >&2
+            echo "ERROR: Gradle succeeded but the APK is missing or empty." >&2
             echo "Files found under Android outputs:" >&2
             find "${GITHUB_WORKSPACE}/android/app/build/outputs" -maxdepth 6 -type f -print 2>/dev/null || true
             exit 1
@@ -87,22 +106,22 @@ jobs:
           RELEASE_TAG="v${VERSION_NAME}"
 
           mkdir -p "${GITHUB_WORKSPACE}/dist"
-          cp "$APK_SOURCE" "${GITHUB_WORKSPACE}/dist/WiCam-debug.apk"
+          cp "$APK_SOURCE" "${GITHUB_WORKSPACE}/dist/WiCam.apk"
           printf '%s\n' "$RELEASE_TAG" > "${GITHUB_WORKSPACE}/dist/release-tag.txt"
           (
             cd "${GITHUB_WORKSPACE}/dist"
-            sha256sum WiCam-debug.apk > SHA256SUMS.txt
+            sha256sum WiCam.apk > SHA256SUMS.txt
           )
 
-          APK_SIZE=$(stat -c '%s' "${GITHUB_WORKSPACE}/dist/WiCam-debug.apk")
+          APK_SIZE=$(stat -c '%s' "${GITHUB_WORKSPACE}/dist/WiCam.apk")
           echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "APK packaged: dist/WiCam-debug.apk (${APK_SIZE} bytes), release tag ${RELEASE_TAG}"
+          echo "APK packaged: dist/WiCam.apk (${APK_SIZE} bytes), release tag ${RELEASE_TAG}"
 
           {
             echo "### Android APK created"
-            echo "- File: WiCam-debug.apk"
+            echo "- File: WiCam.apk"
             echo "- App version: ${VERSION_NAME}"
             echo "- Release tag: ${RELEASE_TAG}"
             echo "- Size: ${APK_SIZE} bytes"
@@ -116,13 +135,13 @@ jobs:
         run: gradle --project-dir android --no-daemon --stacktrace :app:lintDebug
 
       # Upload even if a later test/lint step fails, as long as APK assembly succeeded.
-      - name: Upload debug APK and checksum
+      - name: Upload APK and checksum
         if: ${{ always() && steps.package_apk.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
-          name: WiCam-debug-apk
+          name: WiCam-apk
           path: |
-            ${{ github.workspace }}/dist/WiCam-debug.apk
+            ${{ github.workspace }}/dist/WiCam.apk
             ${{ github.workspace }}/dist/SHA256SUMS.txt
             ${{ github.workspace }}/dist/release-tag.txt
           if-no-files-found: error
@@ -176,6 +195,7 @@ jobs:
     # Every successful main/master build publishes. PRs never publish.
     if: >-
       success() &&
+      needs.android.outputs.signed == 'true' &&
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     permissions:
@@ -193,14 +213,14 @@ jobs:
       - name: Download verified APK artifact
         uses: actions/download-artifact@v8
         with:
-          name: WiCam-debug-apk
+          name: WiCam-apk
           path: dist
 
       - name: Verify release files
         shell: bash
         run: |
           set -euo pipefail
-          test -s dist/WiCam-debug.apk
+          test -s dist/WiCam.apk
           test -s dist/SHA256SUMS.txt
           test -s dist/release-tag.txt
           cd dist
@@ -234,14 +254,14 @@ jobs:
           set -euo pipefail
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \
-              dist/WiCam-debug.apk \
+              dist/WiCam.apk \
               dist/SHA256SUMS.txt \
               --clobber
             gh release edit "$RELEASE_TAG" --title "WiCam ${RELEASE_TAG}"
             echo "Updated existing release ${RELEASE_TAG} with the newest validated APK." >> "$GITHUB_STEP_SUMMARY"
           else
             gh release create "$RELEASE_TAG" \
-              dist/WiCam-debug.apk \
+              dist/WiCam.apk \
               dist/SHA256SUMS.txt \
               --title "WiCam ${RELEASE_TAG}" \
               --generate-notes \

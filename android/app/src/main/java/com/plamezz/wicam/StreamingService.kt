@@ -246,7 +246,8 @@ class StreamingService : LifecycleService() {
             acquireWifiLock()
             startStreamingInfrastructure()
             startCamera()
-            if (hasAudioPermission()) startMicrophone() else micEnabled = false
+            val wantMic = getSharedPreferences("wicam", MODE_PRIVATE).getBoolean("mic", true)
+            if (wantMic && hasAudioPermission()) startMicrophone() else micEnabled = false
         } catch (error: Exception) {
             Log.e(TAG, "Không thể khởi động dịch vụ WiCam", error)
             stopStreamingNow()
@@ -268,6 +269,24 @@ class StreamingService : LifecycleService() {
         }
     }
 
+    val isFrontCamera: Boolean get() = useFrontCamera
+    private var camera: androidx.camera.core.Camera? = null
+    var isTorchOn = false
+        private set
+    val hasTorch: Boolean get() = camera?.cameraInfo?.hasFlashUnit() == true
+
+    fun setTorch(on: Boolean): Boolean {
+        val active = camera ?: return false
+        if (!active.cameraInfo.hasFlashUnit()) return false
+        active.cameraControl.enableTorch(on)
+        isTorchOn = on
+        return true
+    }
+
+    fun setZoom(linear: Float) {
+        camera?.cameraControl?.setLinearZoom(linear.coerceIn(0f, 1f))
+    }
+
     fun switchCamera() {
         useFrontCamera = !useFrontCamera
         if (streaming) bindCamera()
@@ -282,7 +301,7 @@ class StreamingService : LifecycleService() {
 
     fun setVideoQuality(width: Int, height: Int, fps: Int, quality: Int) {
         if (width <= 0 || height <= 0 || fps !in 5..30) return
-        if (targetWidth == width && targetHeight == height && targetFps == fps && jpegQuality == quality) return
+        if (targetWidth == width && targetHeight == height && targetFps == fps && preferredJpegQuality == quality.coerceIn(55, 90)) return
         targetWidth = width
         targetHeight = height
         targetFps = fps
@@ -313,6 +332,8 @@ class StreamingService : LifecycleService() {
         previewUseCase = null
         imageAnalysis = null
         previewBound = false
+        camera = null
+        isTorchOn = false
         try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
         releaseCpuWakeLock()
         releaseWifiLock()
@@ -474,7 +495,8 @@ class StreamingService : LifecycleService() {
             previewUseCase = preview
             val selector = if (useFrontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
             val useCases = if (previewSurfaceProvider != null) arrayOf<UseCase>(preview, analysis) else arrayOf<UseCase>(analysis)
-            provider.bindToLifecycle(this, selector, *useCases)
+            camera = provider.bindToLifecycle(this, selector, *useCases)
+            if (isTorchOn && hasTorch) camera?.cameraControl?.enableTorch(true) else isTorchOn = false
             previewBound = previewSurfaceProvider != null
         } catch (error: Exception) {
             previewBound = false
@@ -486,10 +508,10 @@ class StreamingService : LifecycleService() {
                     val analysis = imageAnalysis ?: return
                     val preview = previewUseCase
                     if (preview != null && previewSurfaceProvider != null) {
-                        provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                        camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
                         previewBound = true
                     } else {
-                        provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                        camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
                         previewBound = false
                     }
                 } catch (fallbackError: Exception) {

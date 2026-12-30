@@ -13,8 +13,26 @@ android {
         applicationId = "com.plamezz.wicam"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 5
+        versionName = "1.3.0"
+        val repo = System.getenv("GITHUB_REPOSITORY") ?: "Hero-Entertainment114/WiCam"
+        buildConfigField("String", "UPDATE_REPO", "\"$repo\"")
+    }
+
+    buildFeatures { buildConfig = true }
+
+    // A stable key is required: Android refuses updates signed with a different key.
+    val keystorePath = System.getenv("WICAM_KEYSTORE")
+    signingConfigs {
+        if (keystorePath != null) create("release") {
+            storeFile = file(keystorePath)
+            storePassword = System.getenv("WICAM_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("WICAM_KEY_ALIAS")
+            keyPassword = System.getenv("WICAM_KEY_PASSWORD")
+        }
+    }
+    buildTypes {
+        release { signingConfig = signingConfigs.findByName("release") }
     }
 
     compileOptions {
