@@ -14,6 +14,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /** Checks GitHub Releases, downloads the APK, verifies SHA-256, then opens Android's installer. */
@@ -70,13 +71,13 @@ class Updater(private val activity: Activity) {
         }
         busy = true
         val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-        @Volatile var cancelled = false
+        val cancelled = AtomicBoolean(false)
         val dialog = AlertDialog.Builder(activity)
             .setTitle("Đang tải bản cập nhật")
             .setMessage("Đang kết nối...")
             .setView(bar)
             .setCancelable(false)
-            .setNegativeButton("Hủy") { _, _ -> cancelled = true }
+            .setNegativeButton("Hủy") { _, _ -> cancelled.set(true) }
             .show()
         thread {
             try {
@@ -99,7 +100,7 @@ class Updater(private val activity: Activity) {
                     connection.inputStream.use { input ->
                         FileOutputStream(part, resumed).use { output ->
                             val buffer = ByteArray(128 * 1024)
-                            while (!cancelled) {
+                            while (!cancelled.get()) {
                                 val count = input.read(buffer)
                                 if (count < 0) break
                                 output.write(buffer, 0, count)
@@ -114,7 +115,7 @@ class Updater(private val activity: Activity) {
                             }
                         }
                     }
-                    if (cancelled) return@thread
+                    if (cancelled.get()) return@thread
                     if (sha256(part) != expected) {
                         if (total > 0 && part.length() >= total) part.delete()
                         error("Tải chưa đủ hoặc sai mã SHA-256. Thử lại để tải tiếp.")
