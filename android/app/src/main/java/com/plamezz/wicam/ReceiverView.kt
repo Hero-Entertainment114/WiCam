@@ -231,8 +231,16 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
 
     private fun invalidateChallenge(host: String, nonce: String) {
         thread {
-            try { open("https://$host:8765/challenge/verify?nonce=$nonce&choice=-1").close() }
-            catch (_: Exception) { /* The short-lived challenge expires automatically if offline. */ }
+            try {
+                val request = open("https://$host:8765/challenge/verify?nonce=$nonce&choice=-1")
+                try {
+                    // Read the response before disconnecting so the server consumes the
+                    // one-shot cancellation request instead of dropping it mid-flight.
+                    request.responseCode
+                } finally {
+                    request.disconnect()
+                }
+            } catch (_: Exception) { /* The short-lived challenge expires automatically if offline. */ }
         }
     }
 

@@ -39,6 +39,7 @@ class MainActivity : ComponentActivity() {
         val BG = 0xFF0B0F14.toInt()
         val CARD = 0xFF151C26.toInt()
         val TILE = 0xFF222C3A.toInt()
+        val FIELD = 0xFF101720.toInt()
         val ON = 0xFF1F6F5B.toInt()
         val DANGER = 0xFF9B3B48.toInt()
         val TEXT = 0xFFF2F5F8.toInt()
@@ -125,7 +126,7 @@ class MainActivity : ComponentActivity() {
         override fun onServiceDisconnected(name: ComponentName?) {
             streamingService = null
             isBound = false
-            statusView.text = UiText.get(this, "camera_service_lost")
+            statusView.text = UiText.get(this@MainActivity, "camera_service_lost")
         }
     }
 
@@ -356,7 +357,7 @@ class MainActivity : ComponentActivity() {
         }
         val options = ScanOptions().apply {
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt(UiText.get(this, "qr_scan_prompt"))
+            setPrompt(UiText.get(this@MainActivity, "qr_scan_prompt"))
             setBeepEnabled(false)
             setOrientationLocked(false)
             setBarcodeImageEnabled(false)
