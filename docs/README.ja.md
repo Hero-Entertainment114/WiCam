@@ -13,8 +13,8 @@
 | Windows 10/11 | `WiCam.exe` | x64デスクトップ版。 |
 | Debian / Ubuntu | `WiCam-1.6.6-Linux-amd64.deb` | デスクトップランチャーを登録します。 |
 | Linux x86_64 | `WiCam-1.6.6-Linux-x86_64.tar.gz` | ポータブル版。 |
-| macOS Apple Silicon | `.dmg` / `.zip` arm64 | ARMネイティブ版。 |
-| macOS Intel | `.dmg` / `.zip` x86_64 | Intelネイティブ版。 |
+| macOS Apple Silicon | `.zip` は常に提供、`.dmg` はRunnerの空き容量がある場合 | ARMネイティブ版。 |
+| macOS Intel | `.zip` は常に提供、`.dmg` はRunnerの空き容量がある場合 | Intelネイティブ版。 |
 
 公開ワークフローで作成したmacOSパッケージは、署名証明書を設定しない限りコード署名・公証されません。Gatekeeperが「プライバシーとセキュリティ」での許可を求める場合があります。Nightlyはテスト用です。
 

@@ -40,8 +40,10 @@ GitHub Actions builds platform-native packages on native runners:
 
 - Windows x64: `WiCam.exe`.
 - Debian/Ubuntu x64: `.deb` installer and `.tar.gz` portable archive.
-- macOS arm64: `.dmg` and `.zip`.
-- macOS Intel x86_64: `.dmg` and `.zip`.
+- macOS arm64: `.zip` is mandatory; `.dmg` is also produced when runner disk capacity permits.
+- macOS Intel x86_64: `.zip` is mandatory; `.dmg` is also produced when runner disk capacity permits.
+
+The macOS packaging step removes PyInstaller work files and pip caches before creating the DMG, creates the DMG before the ZIP to reduce peak disk usage, and falls back to the portable ZIP if `hdiutil` specifically reports insufficient disk space. A failed or missing DMG therefore does not block the release when both architecture-specific app ZIPs are present.
 
 The macOS public build is not code-signed or notarized by default. To distribute macOS builds broadly, add a separate Developer ID signing and notarization workflow with protected credentials. The Linux `.deb` targets amd64; the portable archive is also x86_64.
 

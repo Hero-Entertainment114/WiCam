@@ -13,8 +13,8 @@
 | Windows 10/11 | `WiCam.exe` | x64 데스크톱 앱. |
 | Debian / Ubuntu | `WiCam-1.6.6-Linux-amd64.deb` | 데스크톱 실행 항목을 설치합니다. |
 | Linux x86_64 | `WiCam-1.6.6-Linux-x86_64.tar.gz` | 포터블 패키지. |
-| macOS Apple Silicon | `.dmg` / `.zip` arm64 | ARM 네이티브 빌드. |
-| macOS Intel | `.dmg` / `.zip` x86_64 | Intel 네이티브 빌드. |
+| macOS Apple Silicon | `.zip` 항상 제공, `.dmg`는 러너 디스크 공간이 충분할 때 제공 | ARM 네이티브 빌드. |
+| macOS Intel | `.zip` 항상 제공, `.dmg`는 러너 디스크 공간이 충분할 때 제공 | Intel 네이티브 빌드. |
 
 공개 워크플로에서 만든 macOS 패키지는 별도의 인증서를 설정하지 않으면 코드 서명 및 공증되지 않습니다. Gatekeeper가 개인정보 보호 및 보안 설정에서 실행 허용을 요구할 수 있습니다. Nightly는 테스트용입니다.
 

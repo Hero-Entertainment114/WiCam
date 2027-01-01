@@ -13,8 +13,8 @@
 | Windows 10/11 | `WiCam.exe` | x64 桌面程序。 |
 | Debian / Ubuntu | `WiCam-1.6.6-Linux-amd64.deb` | 安装程序并添加桌面启动项。 |
 | Linux x86_64 | `WiCam-1.6.6-Linux-x86_64.tar.gz` | 便携版本。 |
-| macOS Apple Silicon | `.dmg` / `.zip` arm64 | ARM 原生版本。 |
-| macOS Intel | `.dmg` / `.zip` x86_64 | Intel 原生版本。 |
+| macOS Apple Silicon | 始终提供 `.zip`；Runner 磁盘空间充足时提供 `.dmg` | ARM 原生版本。 |
+| macOS Intel | 始终提供 `.zip`；Runner 磁盘空间充足时提供 `.dmg` | Intel 原生版本。 |
 
 公开工作流生成的 macOS 安装包默认没有代码签名和公证，除非另行配置签名凭据。Gatekeeper 可能要求在“隐私与安全性”中手动允许。Nightly 版本仅供测试。
 

@@ -14,10 +14,10 @@ Get installers from [GitHub Releases](https://github.com/Hero-Entertainment114/W
 | Windows 10/11 | `WiCam.exe` | x64 desktop receiver. |
 | Debian / Ubuntu Linux | `WiCam-1.6.6-Linux-amd64.deb` | Installs a desktop launcher and app under `/opt/wicam`. |
 | Other x86_64 Linux | `WiCam-1.6.6-Linux-x86_64.tar.gz` | Portable PyInstaller build. |
-| macOS Apple Silicon | `WiCam-1.6.6-macOS-arm64.dmg` and `.zip` | Native arm64 build. |
-| macOS Intel | `WiCam-1.6.6-macOS-x86_64.dmg` and `.zip` | Native x86_64 build. |
+| macOS Apple Silicon | `.zip` (always); `.dmg` when runner disk space permits | Native arm64 build. |
+| macOS Intel | `.zip` (always); `.dmg` when runner disk space permits | Native x86_64 build. |
 
-macOS packages built by the public workflow are not code-signed or notarized unless signing credentials are configured. Gatekeeper may require you to approve the app in macOS Privacy & Security. Do not install packages from unofficial mirrors.
+macOS ZIP app archives are always published. DMG disk images are also published when the GitHub runner has enough free disk space; if `hdiutil` runs out of space, the ZIP remains available. macOS packages built by the public workflow are not code-signed or notarized unless signing credentials are configured. Gatekeeper may require you to approve the app in macOS Privacy & Security. Do not install packages from unofficial mirrors.
 
 Nightly releases are marked **Pre-release**. When no Android signing key is configured, the nightly APK is debug-signed and is only intended for testing. Use the latest stable release for normal use.
 

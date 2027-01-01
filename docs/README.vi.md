@@ -14,8 +14,8 @@
 | Windows 10/11 | `WiCam.exe` | Desktop x64. |
 | Debian / Ubuntu | `WiCam-1.6.6-Linux-amd64.deb` | Cài ứng dụng và shortcut trong menu. |
 | Linux x86_64 | `WiCam-1.6.6-Linux-x86_64.tar.gz` | Bản portable. |
-| macOS Apple Silicon | `.dmg` / `.zip` arm64 | Bản native ARM. |
-| macOS Intel | `.dmg` / `.zip` x86_64 | Bản native Intel. |
+| macOS Apple Silicon | `.zip` luôn có; `.dmg` nếu runner đủ dung lượng | Bản native ARM. |
+| macOS Intel | `.zip` luôn có; `.dmg` nếu runner đủ dung lượng | Bản native Intel. |
 
 Bản macOS từ workflow công khai chưa được ký và notarize nếu không cấu hình chứng chỉ. Gatekeeper có thể yêu cầu cho phép ứng dụng trong Privacy & Security. Nightly là bản thử nghiệm; APK debug chỉ dùng để test.
 

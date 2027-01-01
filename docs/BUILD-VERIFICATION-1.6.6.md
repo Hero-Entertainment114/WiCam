@@ -38,3 +38,8 @@ The trusted-device store now applies POSIX mode bits only on POSIX systems. Wind
 The `NotificationChannel.apply` lambdas in `StreamingService` use the explicit `this@StreamingService` receiver when calling `UiText.get`. Within `apply`, bare `this` refers to the `NotificationChannel`, not the Android service context.
 
 See `BUILD-FIX-DESKTOP-APK-2027-01-01.md` for details of the latest Windows and Android build fixes.
+
+
+## macOS disk-space fallback
+
+The CI macOS packaging step cleans PyInstaller/pip temporary data, creates the DMG before the ZIP to lower peak disk usage, and publishes the architecture-specific ZIP even when `hdiutil` fails specifically with an out-of-space error. Stable release validation requires both arm64 and x86_64 ZIPs; DMGs are additional installers when available.

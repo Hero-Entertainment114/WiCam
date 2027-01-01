@@ -280,10 +280,90 @@ jobs:
           set -euo pipefail
           VERSION="$(tr -d '\r\n' < VERSION)"
           ARCH="$(uname -m)"
-          test -d dist/WiCam.app
-          ditto -c -k --sequesterRsrc --keepParent dist/WiCam.app "dist/WiCam-${VERSION}-macOS-${ARCH}.zip"
-          hdiutil create -volname WiCam -srcfolder dist/WiCam.app -ov -format UDZO "dist/WiCam-${VERSION}-macOS-${ARCH}.dmg"
-          (cd dist && shasum -a 256 WiCam-*-macOS-*.zip WiCam-*-macOS-*.dmg > "SHA256-macOS-${ARCH}.txt")
+          APP="dist/WiCam.app"
+          DMG="dist/WiCam-${VERSION}-macOS-${ARCH}.dmg"
+          ZIP="dist/WiCam-${VERSION}-macOS-${ARCH}.zip"
+          DMG_LOG="$RUNNER_TEMP/wicam-hdiutil-create.log"
+
+          test -d "$APP"
+          echo "Disk space before macOS packaging:"
+          df -h / "$RUNNER_TEMP" || true
+          du -sh "$APP" build dist 2>/dev/null || true
+
+          # PyInstaller's work directory and pip cache are no longer needed once
+          # the .app exists. Removing them before hdiutil materially lowers the
+          # peak disk usage on standard macOS hosted runners.
+          rm -rf build .pytest_cache windows/.pytest_cache windows/__pycache__
+          find windows -type d -name __pycache__ -prune -exec rm -rf {} +
+          python -m pip cache purge || true
+          rm -rf "$HOME/Library/Caches/pip" 2>/dev/null || true
+          df -h / "$RUNNER_TEMP" || true
+
+          # Create the DMG first. Creating the ZIP first leaves another large
+          # copy of the app on disk while hdiutil stages its filesystem image.
+          # A ZIP archive is always produced as a portable fallback if the
+          # runner genuinely runs out of disk space while creating the DMG.
+          DMG_CREATED=false
+          if hdiutil create \
+              -volname WiCam \
+              -srcfolder "$APP" \
+              -ov \
+              -format UDZO \
+              -imagekey zlib-level=9 \
+              "$DMG" 2>&1 | tee "$DMG_LOG"; then
+            DMG_CREATED=true
+          else
+            if grep -Eiq 'No space left on device|not enough space|no space left' "$DMG_LOG"; then
+              echo "::warning::DMG creation skipped because the macOS runner ran out of disk space. The portable app ZIP will still be published."
+              rm -f "$DMG"
+              # hdiutil may leave a partially attached volume on failure.
+              if mount | grep -Fq '/Volumes/WiCam'; then
+                hdiutil detach /Volumes/WiCam -force || true
+              fi
+            else
+              cat "$DMG_LOG" >&2
+              exit 1
+            fi
+          fi
+
+          MOUNT="$RUNNER_TEMP/wicam-dmg-mount"
+          mkdir -p "$MOUNT"
+          cleanup_dmg_mount() {
+            if mount | grep -Fq "$MOUNT"; then
+              hdiutil detach "$MOUNT" -force || true
+            fi
+          }
+          trap cleanup_dmg_mount EXIT
+
+          if [[ "$DMG_CREATED" == "true" ]]; then
+            test -s "$DMG"
+            # Mount first. If the mount cannot be opened, preserve the app and
+            # fall back to its ZIP instead of failing the whole macOS job.
+            if hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"; then
+              # The DMG contains the complete app. Remove the source bundle,
+              # then make the ZIP from the mounted copy. This avoids keeping
+              # app + DMG + ZIP on disk at the same time.
+              rm -rf "$APP"
+              ditto -c -k --sequesterRsrc --keepParent "$MOUNT/WiCam.app" "$ZIP"
+              hdiutil detach "$MOUNT"
+              (cd dist && shasum -a 256 "$(basename "$ZIP")" "$(basename "$DMG")" > "SHA256-macOS-${ARCH}.txt")
+            else
+              echo "::warning::Could not mount the created DMG. Keeping the portable ZIP instead."
+              rm -f "$DMG"
+              ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+              rm -rf "$APP"
+              (cd dist && shasum -a 256 "$(basename "$ZIP")" > "SHA256-macOS-${ARCH}.txt")
+            fi
+          else
+            # When hdiutil cannot allocate enough temporary space, keep the
+            # portable app ZIP as the supported release artifact.
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+            rm -rf "$APP"
+            (cd dist && shasum -a 256 "$(basename "$ZIP")" > "SHA256-macOS-${ARCH}.txt")
+          fi
+          test -s "$ZIP"
+          echo "Disk space after macOS packaging:"
+          df -h / "$RUNNER_TEMP" || true
           echo "::warning::macOS package is not code-signed or notarized unless signing secrets are configured separately. Gatekeeper may require user approval."
       - name: Upload platform installer artifact
         uses: actions/upload-artifact@v7
@@ -331,7 +411,10 @@ jobs:
           [[ -n "$(find release-assets -maxdepth 1 -type f \( -name 'WiCam.apk' -o -name 'WiCam-debug.apk' \) -print -quit)" ]]
           [[ -s release-assets/WiCam.exe ]]
           [[ -s "$(find release-assets -maxdepth 1 -name 'WiCam-*-Linux-amd64.deb' -print -quit)" ]]
-          [[ -s "$(find release-assets -maxdepth 1 -name 'WiCam-*-macOS-*.dmg' -print -quit)" ]]
+          # The app ZIP is mandatory for each architecture. DMG is produced
+          # when runner disk space permits; ZIP remains a valid portable app.
+          [[ -s "$(find release-assets -maxdepth 1 -name 'WiCam-*-macOS-arm64.zip' -print -quit)" ]]
+          [[ -s "$(find release-assets -maxdepth 1 -name 'WiCam-*-macOS-x86_64.zip' -print -quit)" ]]
           cat > release-assets/build-info.json <<EOF
           {
             "version": "${VERSION}",
@@ -383,18 +466,18 @@ jobs:
           else
             if [[ "$CHANNEL" == "nightly" ]]; then
               gh release create "$RELEASE_TAG" "${FILES[@]}" --title "WiCam Nightly" --prerelease \
-                --notes "Automated preview build for commit ${GITHUB_SHA}. Includes Android APK (debug-signed only when no signing key is configured), Windows EXE, Linux DEB and portable archive, and macOS DMG/app archives. macOS packages are not signed or notarized unless separately configured."
+                --notes "Automated preview build for commit ${GITHUB_SHA}. Includes Android APK (debug-signed only when no signing key is configured), Windows EXE, Linux DEB and portable archive, and macOS app ZIPs plus DMGs when runner disk capacity permits. macOS packages are not signed or notarized unless separately configured."
             else
               gh release create "$RELEASE_TAG" "${FILES[@]}" --title "WiCam ${VERSION}" --verify-tag \
-                --notes "Official WiCam ${VERSION} release. Includes Android APK, Windows executable, Linux installer/archive, macOS installer/archive, build metadata, and SHA-256 checksums."
+                --notes "Official WiCam ${VERSION} release. Includes Android APK, Windows executable, Linux installer/archive, macOS app ZIPs and DMGs when available, build metadata, and SHA-256 checksums."
             fi
           fi
           if [[ "$CHANNEL" == "nightly" ]]; then
-            NOTES="Automated preview build for commit ${GITHUB_SHA}. Includes Android APK (debug-signed only when no signing key is configured), Windows EXE, Linux DEB and portable archive, and macOS DMG/app archives. macOS packages are not signed or notarized unless separately configured."
+            NOTES="Automated preview build for commit ${GITHUB_SHA}. Includes Android APK (debug-signed only when no signing key is configured), Windows EXE, Linux DEB and portable archive, and macOS app ZIPs plus DMGs when runner disk capacity permits. macOS packages are not signed or notarized unless separately configured."
             gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --method PATCH \
               -f name="WiCam Nightly" -f body="$NOTES" -F prerelease=true -F make_latest=false >/dev/null
           else
-            NOTES="Official WiCam ${VERSION} release. Includes Android APK, Windows executable, Linux installer/archive, macOS installer/archive, build metadata, and SHA-256 checksums."
+            NOTES="Official WiCam ${VERSION} release. Includes Android APK, Windows executable, Linux installer/archive, macOS app ZIPs and DMGs when available, build metadata, and SHA-256 checksums."
             gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --method PATCH \
               -f name="WiCam ${VERSION}" -f body="$NOTES" -F prerelease=false -F make_latest=true >/dev/null
           fi

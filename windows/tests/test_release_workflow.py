@@ -55,3 +55,24 @@ def test_release_metadata_promotes_stable_tag_and_keeps_nightly_prerelease() -> 
     assert "-F prerelease=true -F make_latest=false" in WORKFLOW
     assert "-F prerelease=false -F make_latest=true" in WORKFLOW
     assert 'releases/tags/${RELEASE_TAG}' in WORKFLOW
+
+
+def test_macos_packaging_is_disk_aware_and_zip_is_required_fallback() -> None:
+    assert "python -m pip cache purge || true" in WORKFLOW
+    assert "rm -rf build .pytest_cache" in WORKFLOW
+    assert "No space left on device" in WORKFLOW
+    assert "macOS app ZIPs plus DMGs when runner disk capacity permits" in WORKFLOW
+    assert 'WiCam-*-macOS-arm64.zip' in WORKFLOW
+    assert 'WiCam-*-macOS-x86_64.zip' in WORKFLOW
+    assert 'hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"' in WORKFLOW
+    assert 'trap cleanup_dmg_mount EXIT' in WORKFLOW
+    assert 'Could not mount the created DMG. Keeping the portable ZIP instead.' in WORKFLOW
+    assert 'ditto -c -k --sequesterRsrc --keepParent "$MOUNT/WiCam.app" "$ZIP"' in WORKFLOW
+
+
+def test_macos_dmg_is_created_before_zip_and_fallback_is_available() -> None:
+    dmg_position = WORKFLOW.index('if hdiutil create', WORKFLOW.index('Package macOS DMG and app archive'))
+    zip_position = WORKFLOW.index('ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"', dmg_position)
+    assert dmg_position < zip_position
+    assert 'DMG_CREATED=false' in WORKFLOW
+    assert 'DMG_CREATED=true' in WORKFLOW
