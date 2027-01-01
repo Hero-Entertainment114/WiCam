@@ -102,9 +102,7 @@ class StreamingService : LifecycleService() {
     @Volatile private var pendingSessionChallenge: PendingSessionChallenge? = null
     val securityChallengeDisplay: String
         get() = pendingSessionChallenge?.takeIf { it.expiresAtMs >= System.currentTimeMillis() }
-            ?.let { challenge -> challenge.options.mapIndexed { index, value ->
-                (if (index == challenge.answerIndex) "◆ " else "   ") + value
-            }.joinToString("      ") } ?: ""
+            ?.let { challenge -> challenge.options.getOrNull(challenge.answerIndex).orEmpty() } ?: ""
     @Volatile private var pairingCode = newPairingCode()
     @Volatile private var pairingCodeExpiresAt = System.currentTimeMillis() + PAIRING_CODE_TTL_MS
     @Volatile private var pairingCodeUsed = false
@@ -130,6 +128,8 @@ class StreamingService : LifecycleService() {
     private val jpegOutput = ByteArrayOutputStream(512 * 1024)
     private var previewSurfaceProvider: Preview.SurfaceProvider? = null
     @Volatile private var mjpegServer: MjpegServer? = null
+    @Volatile private var localWebRtcSender: LocalWebRtcSender? = null
+    private val localWebRtcLock = Any()
     private var useFrontCamera = false
     @Volatile private var targetWidth = 640
     @Volatile private var targetHeight = 360
@@ -506,6 +506,10 @@ class StreamingService : LifecycleService() {
         approvedInviteHosts.clear()
         qrScanPaused = false
         stopMicrophone()
+        synchronized(localWebRtcLock) {
+            try { localWebRtcSender?.close() } catch (_: Exception) {}
+            localWebRtcSender = null
+        }
         stopInfrastructure()
         latestFrame.set(null)
         try { cameraProvider?.unbindAll() } catch (_: Exception) {}
@@ -588,6 +592,23 @@ class StreamingService : LifecycleService() {
         audioHistory.firstOrNull { it.sequence > afterSequence }
     }
 
+    private fun createLocalWebRtcAnswer(offerSdp: String): String? {
+        if (audioOnlyMode || !streaming) return null
+        return try {
+            synchronized(localWebRtcLock) {
+                val sender = localWebRtcSender ?: LocalWebRtcSender(this).also { localWebRtcSender = it }
+                sender.createAnswer(offerSdp)
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Local WebRTC offer failed", error)
+            synchronized(localWebRtcLock) {
+                try { localWebRtcSender?.close() } catch (_: Exception) {}
+                localWebRtcSender = null
+            }
+            null
+        }
+    }
+
     private fun startStreamingInfrastructure() {
         if (!streaming) {
             val server = MjpegServer(
@@ -603,7 +624,8 @@ class StreamingService : LifecycleService() {
                 challengeVerifyProvider = { nonce, choice -> verifySessionChallenge(nonce, choice) },
                 pairingExchangeProvider = { code, requestHost, nonce -> exchangePairingCode(code, requestHost, nonce) },
                 qrStatusProvider = { ticket, requestHost -> isQrInviteApproved(ticket, requestHost) },
-                qrPairingExchangeProvider = { ticket, requestHost, nonce -> exchangeQrInvite(ticket, requestHost, nonce) }
+                qrPairingExchangeProvider = { ticket, requestHost, nonce -> exchangeQrInvite(ticket, requestHost, nonce) },
+                webrtcOfferProvider = { offer -> createLocalWebRtcAnswer(offer) }
             )
             server.start()
             mjpegServer = server
@@ -666,10 +688,14 @@ class StreamingService : LifecycleService() {
                     }
                     lastCameraFrameAtMs = now
                     val frameIntervalMs = 1000L / effectiveFps.coerceIn(5, 30)
-                    // Avoid JPEG work while no OBS/browser/desktop client is receiving video.
-                    if (mjpegServer?.hasVideoClients == true && now - lastEncodedAt >= frameIntervalMs) {
+                    val mjpegActive = mjpegServer?.hasVideoClients == true
+                    val webRtcSender = localWebRtcSender
+                    val webRtcActive = webRtcSender?.hasPeer == true
+                    // Reuse this CameraX analysis graph for either transport. Never bind a second camera.
+                    if ((mjpegActive || webRtcActive) && now - lastEncodedAt >= frameIntervalMs) {
                         lastEncodedAt = now
-                        encodeAndPublish(image)
+                        if (mjpegActive) encodeAndPublish(image)
+                        if (webRtcActive) webRtcSender?.sendFrame(image)
                     }
                 } catch (error: Exception) {
                     Log.w(TAG, "Bỏ qua frame camera", error)
@@ -1098,50 +1124,15 @@ data class AudioPacket(val sequence: Long, val pcm: ByteArray)
 private const val CAMERA_STALL_TIMEOUT_MS = 3_500L
 private const val CAMERA_WATCHDOG_INTERVAL_MS = 1_500L
 
-private const val PAIR_PAGE = """<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WiCam · Xác minh phiên</title><body style="margin:0;background:#0b0f14;color:#f2f5f8;font:16px system-ui;padding:28px;max-width:560px;margin:auto">
-<h1 style="color:#6ee7c0">WiCam</h1><p>Ghép đôi an toàn · TLS · PIN dùng một lần</p>
-<label for="p">PIN 6 chữ số đang hiển thị trên thiết bị phát</label><br><input id="p" inputmode="numeric" autocomplete="one-time-code" maxlength="8" style="box-sizing:border-box;width:100%;font-size:26px;padding:12px;margin:8px 0;background:#151c26;color:white;border:1px solid #344256;border-radius:10px">
-<p>Nhấn tạo mã phiên, sau đó so sánh bốn lựa chọn với màn hình WiCam đang phát. Chọn mã được đánh dấu ◆ ở thiết bị phát. Nếu danh sách khác nhau, hãy hủy.</p>
-<button id="begin" style="width:100%;padding:13px;border:0;border-radius:10px;background:#6ee7c0;color:#07120f;font-weight:700">Tạo 4 mã xác minh</button>
-<div id="choices" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0"></div>
-<button id="pair" disabled style="width:100%;padding:13px;border:0;border-radius:10px;background:#263446;color:#fff;font-weight:700">Xác minh và ghép đôi</button><p id="m" role="status" aria-live="polite"></p>
+private const val PAIR_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WiCam · Secure pairing</title><style>
+:root{color-scheme:dark;--bg:#080d14;--card:#111b28;--line:#26364a;--text:#edf4fb;--muted:#9aacc0;--accent:#69e3bf}*{box-sizing:border-box}body{margin:0;min-height:100vh;padding:28px 16px;background:radial-gradient(ellipse at 50% -20%,#1c3444 0,transparent 55%),var(--bg);color:var(--text);font:16px system-ui,sans-serif}main{width:min(100%,520px);margin:5vh auto;background:var(--card);border:1px solid var(--line);border-radius:22px;padding:28px;box-shadow:0 22px 80px #0008}.brand{font-size:30px;font-weight:800;letter-spacing:-1px;color:var(--accent)}.eyebrow{color:var(--muted);font-size:12px;font-weight:700;letter-spacing:1.4px;text-transform:uppercase}h1{font-size:22px;margin:8px 0}p{color:var(--muted);line-height:1.55}label{display:block;margin:22px 0 7px;font-size:13px;font-weight:700}input{width:100%;border:1px solid var(--line);background:#0b121c;color:var(--text);border-radius:12px;padding:14px;font:700 24px ui-monospace,monospace;letter-spacing:5px;text-align:center}.code{margin:18px 0;padding:24px 12px;border:1px solid var(--line);background:#0a131e;border-radius:16px;text-align:center;font:800 28px ui-monospace,monospace;letter-spacing:2px}button{width:100%;border:0;border-radius:12px;padding:14px 16px;margin-top:9px;font-weight:750;font-size:15px;cursor:pointer;background:#24364a;color:var(--text)}button.primary{background:var(--accent);color:#06130f}button:disabled{opacity:.45;cursor:not-allowed}#step{font-size:12px;font-weight:800;letter-spacing:1px;color:var(--accent)}#m{min-height:26px;margin-top:16px;font-size:13px}
+</style><body><main><div class="brand">WiCam</div><div class="eyebrow">Secure device pairing</div><h1>Connect to this camera</h1><p>Enter the six-digit PIN shown on the sending device. Compare each candidate code with the single verification code displayed there. Each candidate appears once, for up to four checks.</p><label for="p">6-digit PIN</label><input id="p" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••"><button class="primary" id="begin">Start verification</button><div id="step"></div><div class="code" id="candidate">------</div><button class="primary" id="match" disabled>Codes match</button><button id="next" disabled>No match · Next</button><p id="m" role="status" aria-live="polite"></p></main>
 <script>
-let nonce='', choice=-1;
-const message=document.getElementById('m'), choices=document.getElementById('choices'), pairButton=document.getElementById('pair');
-function setMessage(value){message.textContent=value;}
-document.getElementById('begin').addEventListener('click', async function(){
-  try{
-    if(!window.crypto || !crypto.getRandomValues) throw new Error('Trình duyệt không hỗ trợ tạo nonce an toàn.');
-    const health=await fetch('/health',{cache:'no-store'});
-    if(!health.ok) throw new Error('Máy phát chưa sẵn sàng.');
-    const healthData=await health.json();
-    if(healthData.media_mode==='audio_only') throw new Error('Thiết bị đang ở Audio Only. Dùng WiCam Windows để nhận âm thanh; PIN chưa bị sử dụng.');
-    const bytes=crypto.getRandomValues(new Uint8Array(16));
-    nonce=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join(''); choice=-1; pairButton.disabled=true; choices.replaceChildren();
-    const response=await fetch('/challenge?nonce='+nonce,{cache:'no-store'});
-    if(!response.ok) throw new Error('Không tạo được mã phiên. Hãy thử lại.');
-    const data=await response.json();
-    if(!Array.isArray(data.options)||data.options.length!==4) throw new Error('Thiếu bốn mã xác minh.');
-    data.options.forEach((value,index)=>{const button=document.createElement('button'); button.type='button'; button.textContent=value; button.style.cssText='padding:14px 8px;background:#151c26;color:#fff;border:1px solid #344256;border-radius:9px;font:700 18px monospace'; button.addEventListener('click',()=>{choice=index; Array.from(choices.children).forEach((item,i)=>item.style.borderColor=i===index?'#6ee7c0':'#344256'); pairButton.disabled=false;}); choices.appendChild(button);});
-    setMessage('Mã phiên có hiệu lực trong 60 giây. Chọn mã trùng với dấu ◆ trên thiết bị phát.');
-  }catch(error){setMessage(error.message);}
-});
-pairButton.addEventListener('click',async function(){
-  try{
-    const code=document.getElementById('p').value.replace(/[^0-9]/g,'');
-    if(!nonce||choice<0) throw new Error('Hãy tạo mã phiên và chọn một mã trước.');
-    if(!/^[0-9]{6}$/.test(code)) throw new Error('PIN phải gồm đúng 6 chữ số.');
-    pairButton.disabled=true;
-    let response=await fetch('/challenge/verify?nonce='+nonce+'&choice='+choice,{cache:'no-store'});
-    if(!response.ok) throw new Error('Mã được chọn không trùng dấu ◆. Kết nối đã bị từ chối.');
-    response=await fetch('/pair?code='+code+'&nonce='+nonce,{cache:'no-store'});
-    if(!response.ok) throw new Error('PIN sai, hết hạn hoặc đã được sử dụng.');
-    const data=await response.json();
-    if(data.media_mode==='audio_only'||!data.browser_url) throw new Error('Thiết bị đang ở chế độ chỉ âm thanh. Hãy dùng WiCam PC để nhận microphone.');
-    location.href=data.browser_url;
-  }catch(error){pairButton.disabled=false; setMessage(error.message);}
-});
+let nonce='',options=[],index=0;const $=id=>document.getElementById(id),message=$('m');function say(value){message.textContent=value;}function show(){if(index>=options.length){$('candidate').textContent='—';$('step').textContent='';$('match').disabled=true;$('next').disabled=true;say('No matching code was found. Pairing has been cancelled.');return;}$('step').textContent='CHECK '+(index+1)+' OF 4';$('candidate').textContent=options[index];$('match').disabled=false;$('next').disabled=false;$('next').textContent=index===3?'No match · Finish':'No match · Next';}
+$('begin').addEventListener('click',async()=>{try{if(!window.crypto?.getRandomValues)throw new Error('Secure random generation is unavailable.');const health=await fetch('/health',{cache:'no-store'});if(!health.ok)throw new Error('The sending device is not ready.');const status=await health.json();if(status.media_mode==='audio_only')throw new Error('Audio Only is active. Use WiCam Desktop to receive audio.');const bytes=crypto.getRandomValues(new Uint8Array(16));nonce=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');const response=await fetch('/challenge?nonce='+nonce,{cache:'no-store'});if(!response.ok)throw new Error('Could not create a verification session.');const data=await response.json();if(!Array.isArray(data.options)||data.options.length!==4)throw new Error('The device returned an invalid challenge.');options=data.options;index=0;$('begin').disabled=true;show();say('Compare the code above with the code on the sending device.');}catch(error){say(error.message);$('begin').disabled=false;}});
+$('next').addEventListener('click',()=>{index++;show();});
+$('match').addEventListener('click',async()=>{try{if(!nonce||index>=4)throw new Error('Start a new verification first.');$('match').disabled=true;$('next').disabled=true;let response=await fetch('/challenge/verify?nonce='+nonce+'&choice='+index,{cache:'no-store'});if(!response.ok)throw new Error('The code did not match. Pairing was rejected.');const code=$('p').value.replace(/[^0-9]/g,'');if(!/^[0-9]{6}$/.test(code))throw new Error('Enter the six-digit PIN shown on the sending device.');response=await fetch('/pair?code='+code+'&nonce='+nonce,{cache:'no-store'});if(!response.ok)throw new Error('The PIN is invalid, expired, or already used.');const data=await response.json();if(data.media_mode==='audio_only'||!data.browser_url)throw new Error('Audio Only is active. Use WiCam Desktop to receive audio.');location.href=data.browser_url;}catch(error){say(error.message);$('candidate').textContent='—';$('step').textContent='';$('match').disabled=true;$('next').disabled=true;$('begin').disabled=false;nonce='';options=[];index=0;}});
 </script></body></html>"""
 
 private class MjpegServer(
@@ -1157,7 +1148,8 @@ private class MjpegServer(
     private val challengeVerifyProvider: (String, Int) -> Boolean,
     private val pairingExchangeProvider: (String, String?, String) -> String?,
     private val qrStatusProvider: (String, String?) -> Boolean,
-    private val qrPairingExchangeProvider: (String, String?, String) -> String?
+    private val qrPairingExchangeProvider: (String, String?, String) -> String?,
+    private val webrtcOfferProvider: (String) -> String?
 ) {
     @Volatile private var running = false
     @Volatile private var serverSocket: java.net.ServerSocket? = null
@@ -1261,11 +1253,14 @@ private class MjpegServer(
                 val method = requestParts.getOrNull(0) ?: "GET"
                 val target = requestParts.getOrNull(1) ?: "/"
                 var requestHost: String? = null
+                var contentLength = 0
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isEmpty()) break
                     if (line.startsWith("Host:", ignoreCase = true)) {
                         requestHost = line.substringAfter(':').trim()
+                    } else if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                        contentLength = line.substringAfter(':').trim().toIntOrNull() ?: -1
                     }
                 }
                 val path = target.substringBefore('?')
@@ -1376,6 +1371,39 @@ private class MjpegServer(
                 if (!MessageDigest.isEqual(token.toByteArray(), suppliedToken.toByteArray())) {
                     val out = socket.getOutputStream()
                     out.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+
+                if (path == "/webrtc/offer") {
+                    val out = socket.getOutputStream()
+                    if (method != "POST" || contentLength !in 2..512_000) {
+                        out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        return
+                    }
+                    val bodyChars = CharArray(contentLength)
+                    var bodyRead = 0
+                    while (bodyRead < contentLength) {
+                        val count = reader.read(bodyChars, bodyRead, contentLength - bodyRead)
+                        if (count <= 0) break
+                        bodyRead += count
+                    }
+                    if (bodyRead != contentLength) {
+                        out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        return
+                    }
+                    val offerSdp = try { JSONObject(String(bodyChars)).optString("sdp") } catch (_: Exception) { "" }
+                    val answerSdp = if (offerSdp.length in 100..512_000) webrtcOfferProvider(offerSdp) else null
+                    if (answerSdp.isNullOrBlank()) {
+                        out.write("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    } else {
+                        val body = JSONObject().put("type", "answer").put("sdp", answerSdp).toString().toByteArray(Charsets.UTF_8)
+                        out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n" +
+                            "Content-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                        out.write(body)
+                    }
                     out.flush()
                     return
                 }

@@ -51,32 +51,65 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
     @Volatile private var peer: Peer? = null
 
     init {
-        val root = this
         orientation = VERTICAL
         setBackgroundColor(0xFF0B0F14.toInt())
-        fun field(hintText: String, type: Int) = EditText(activity).apply {
-            hint = hintText; inputType = type; setSingleLine()
-            setTextColor(0xFFF2F5F8.toInt()); setHintTextColor(0xFF93A3B8.toInt())
-            root.addView(this)
+        setPadding(dp(14), dp(12), dp(14), dp(14))
+        val top = LinearLayout(activity).apply {
+            orientation = VERTICAL
+            background = rounded(0xFF151C26.toInt(), 20)
+            setPadding(dp(16), dp(15), dp(16), dp(15))
         }
-        fun button(label: String, action: () -> Unit) = Button(activity).apply {
-            text = label; isAllCaps = false
-            setOnClickListener { action() }
-            root.addView(this)
-        }
-        address = field("Địa chỉ máy phát, ví dụ 192.168.1.5", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        button("Tự tìm máy phát") { find() }
-        pin = field("PIN 6 số", InputType.TYPE_CLASS_NUMBER)
-        button("Kết nối / Ngắt") { if (connection == null) connect() else stop() }
-        button("⇄ Đảo chiều (chuyển sang gửi)") {
-            peer?.let { onSwap(it) } ?: run { status.text = "Hãy kết nối trước." }
-        }
+        top.addView(TextView(activity).apply {
+            text = t("receiver_title"); textSize = 18f; setTextColor(0xFFF2F5F8.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        address = field(t("receiver_address"), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI, top)
+        val topActions = LinearLayout(activity).apply { orientation = HORIZONTAL }
+        topActions.addView(styledButton(t("receiver_search")) { find() }, LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(5) })
+        topActions.addView(styledButton(t("receiver_connect")) { if (connection == null) connect() else stop() }, LayoutParams(0, dp(48), 1f).apply { leftMargin = dp(5) })
+        top.addView(topActions, LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        pin = field(t("receiver_pin"), InputType.TYPE_CLASS_NUMBER, top)
+        top.addView(styledButton(t("receiver_switch")) {
+            peer?.let { onSwap(it) } ?: run { status.text = t("receiver_idle") }
+        }, LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+        addView(top, LayoutParams(-1, -2))
+
         status = TextView(activity).apply {
-            setTextColor(0xFF6EE7C0.toInt()); gravity = Gravity.CENTER
-            root.addView(this)
+            text = t("receiver_idle"); textSize = 12f; setTextColor(0xFF69E3BF.toInt())
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(10), dp(4), dp(10))
         }
-        image = ImageView(activity).apply { setBackgroundColor(0xFF000000.toInt()) }
-        root.addView(image, LayoutParams(-1, 0, 1f))
+        addView(status, LayoutParams(-1, -2))
+        val preview = LinearLayout(activity).apply {
+            orientation = VERTICAL
+            background = rounded(0xFF151C26.toInt(), 20)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        image = ImageView(activity).apply {
+            setBackground(rounded(0xFF05080C.toInt(), 14))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            clipToOutline = true
+        }
+        preview.addView(image, LayoutParams(-1, 0, 1f))
+        addView(preview, LayoutParams(-1, 0, 1f))
+    }
+
+    private fun t(key: String): String = UiText.get(activity, key)
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun rounded(color: Int, radius: Int) = android.graphics.drawable.GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(radius).toFloat()
+    }
+    private fun styledButton(textValue: String, action: () -> Unit) = Button(activity).apply {
+        text = textValue; isAllCaps = false; textSize = 12f; setTextColor(0xFFF2F5F8.toInt())
+        background = rounded(0xFF222C3A.toInt(), 14); stateListAnimator = null
+        setOnClickListener { action() }
+    }
+    private fun field(hintText: String, type: Int, parent: LinearLayout) = EditText(activity).apply {
+        hint = hintText; inputType = type; setSingleLine()
+        textSize = 14f; setPadding(dp(13), dp(12), dp(13), dp(12))
+        setTextColor(0xFFF2F5F8.toInt()); setHintTextColor(0xFF93A3B8.toInt())
+        background = rounded(0xFF222C3A.toInt(), 12)
+        parent.addView(this, LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
     }
 
     private fun show(id: Int, message: String) = activity.runOnUiThread { if (id == session) status.text = message }
@@ -91,7 +124,7 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
 
     private fun find() {
         val id = session
-        status.text = "Đang tìm..."
+        status.text = t("receiver_finding")
         thread {
             try {
                 DatagramSocket().use { socket ->
@@ -112,12 +145,12 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
                         val host = packet.address.hostAddress ?: continue
                         if (host in own) continue
                         val name = JSONObject(String(packet.data, 0, packet.length)).optString("name", host)
-                        activity.runOnUiThread { address.setText(host); status.text = "Đã thấy $name. Nhập PIN." }
+                        activity.runOnUiThread { address.setText(host); status.text = t("receiver_found").replace("{name}", name) }
                         break
                     }
                 }
             } catch (_: Exception) {
-                show(id, "Không tìm thấy. Hãy nhập địa chỉ IP thủ công.")
+                show(id, t("receiver_not_found"))
             }
         }
     }
@@ -126,11 +159,11 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
         val host = address.text.toString().trim().removePrefix("https://").substringBefore('/').substringBefore(':')
         val code = pin.text.toString().trim()
         if (!host.matches(Regex("[A-Za-z0-9.-]+")) || code.length != 6) {
-            status.text = "Nhập địa chỉ hợp lệ và PIN 6 số."
+            status.text = t("receiver_bad_input")
             return
         }
         val id = ++session
-        status.text = "Đang tạo mã xác minh phiên..."
+        status.text = t("receiver_verifying")
         thread {
             try {
                 var der: ByteArray? = null
@@ -147,56 +180,82 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
                 val nonce = nonceBytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
                 val expected = Tls.sessionChallenge(certificate, nonce)
                 val challengeResponse = open("https://$host:8765/challenge?nonce=$nonce")
-                if (challengeResponse.responseCode != 200) throw IllegalStateException("Máy gửi không tạo được mã phiên.")
+                if (challengeResponse.responseCode != 200) throw IllegalStateException(t("sender_no_challenge"))
                 val challengeJson = JSONObject(challengeResponse.inputStream.bufferedReader().use { it.readText() })
-                val optionsJson = challengeJson.optJSONArray("options") ?: throw IllegalStateException("Thiếu bốn mã xác minh.")
+                val optionsJson = challengeJson.optJSONArray("options") ?: throw IllegalStateException(t("challenge_options_missing"))
                 val options = (0 until optionsJson.length()).map { optionsJson.getString(it) }
                 if (options != expected.options) {
-                    throw SecurityException("Bốn mã phiên không trùng với chứng chỉ TLS. Hãy dừng kết nối.")
+                    throw SecurityException(t("challenge_tls_mismatch"))
                 }
                 activity.runOnUiThread {
                     if (id != session) return@runOnUiThread
-                    val selected = intArrayOf(-1)
-                    AlertDialog.Builder(activity)
-                        .setTitle("Chọn mã khác biệt")
-                        .setMessage("Trên WiCam đang gửi, một mã được đánh dấu ◆. Đối chiếu bốn mã, sau đó chọn mã được đánh dấu ở bên kia. Nếu danh sách không trùng, hãy hủy.")
-                        .setSingleChoiceItems(options.toTypedArray(), -1) { _, which -> selected[0] = which }
-                        .setPositiveButton("Xác minh") { _, _ ->
-                            if (selected[0] !in 0..3) {
-                                show(id, "Chưa chọn mã. Kết nối đã hủy.")
-                            } else {
-                                verifyChallengeAndPair(host, code, nonce, selected[0], id)
-                            }
-                        }
-                        .setNegativeButton("Hủy") { _, _ -> show(id, "Đã hủy xác minh.") }
-                        .show()
+                    showChallengeStep(host, code, nonce, options, 0, id)
                 }
             } catch (error: Exception) {
-                show(id, "Xác minh thất bại: ${error.localizedMessage ?: "lỗi kết nối"}")
+                show(id, t("challenge_verify_error").replace("{reason}", error.localizedMessage ?: "connection error"))
             }
         }
     }
 
+    private fun showChallengeStep(host: String, code: String, nonce: String, options: List<String>, index: Int, id: Int) {
+        if (id != session) return
+        if (index >= options.size) {
+            invalidateChallenge(host, nonce)
+            show(id, t("challenge_none"))
+            return
+        }
+        val candidate = options[index]
+        activity.runOnUiThread {
+            if (id != session) return@runOnUiThread
+            val dialog = AlertDialog.Builder(activity)
+                .setTitle(t("challenge_title").replace("{step}", (index + 1).toString()))
+                .setMessage(t("challenge_body") + "\n\n$candidate")
+                .setPositiveButton(t("challenge_match")) { _, _ -> verifyChallengeAndPair(host, code, nonce, index, id) }
+                .setNegativeButton(if (index == 3) t("challenge_finish") else t("challenge_next")) { _, _ ->
+                    showChallengeStep(host, code, nonce, options, index + 1, id)
+                }
+                .setNeutralButton(t("challenge_cancel")) { _, _ ->
+                    invalidateChallenge(host, nonce)
+                    show(id, t("challenge_cancelled"))
+                }
+                .create()
+            dialog.setOnCancelListener {
+                if (id == session) {
+                    invalidateChallenge(host, nonce)
+                    show(id, t("challenge_cancelled"))
+                }
+            }
+            dialog.show()
+        }
+    }
+
+    private fun invalidateChallenge(host: String, nonce: String) {
+        thread {
+            try { open("https://$host:8765/challenge/verify?nonce=$nonce&choice=-1").close() }
+            catch (_: Exception) { /* The short-lived challenge expires automatically if offline. */ }
+        }
+    }
+
     private fun verifyChallengeAndPair(host: String, code: String, nonce: String, choice: Int, id: Int) {
-        status.text = "Đang xác minh mã phiên..."
+        status.text = t("receiver_verifying")
         thread {
             try {
                 val verify = open("https://$host:8765/challenge/verify?nonce=$nonce&choice=$choice")
-                if (verify.responseCode != 200) throw SecurityException("Mã đã chọn không trùng mã được đánh dấu trên thiết bị gửi.")
+                if (verify.responseCode != 200) throw SecurityException(t("challenge_tls_mismatch"))
                 pair(host, code, nonce, id)
             } catch (error: Exception) {
-                show(id, "Không xác minh được: ${error.localizedMessage ?: "hãy thử lại"}")
+                show(id, t("challenge_verify_error").replace("{reason}", error.localizedMessage ?: "try again"))
             }
         }
     }
 
     private fun pair(host: String, code: String, nonce: String, id: Int) {
-        status.text = "Đang ghép đôi..."
+        status.text = t("receiver_connecting")
         thread {
             try {
                 val pair = open("https://$host:8765/pair?code=$code&nonce=$nonce")
                 if (pair.responseCode != 200) {
-                    show(id, "PIN sai, hết hạn hoặc đang tạm khóa.")
+                    show(id, t("challenge_pin_invalid"))
                     return@thread
                 }
                 val video = JSONObject(pair.inputStream.bufferedReader().use { it.readText() }).getString("video_url")
@@ -205,7 +264,7 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
                     if (id == session) start(Peer("https://$host:8765", video.substringAfter("token="), checkNotNull(tls)), id)
                 }
             } catch (_: Exception) {
-                show(id, "Không kết nối được. Kiểm tra cùng Wi-Fi và địa chỉ.")
+                show(id, t("receiver_connection_error"))
             }
         }
     }
@@ -214,7 +273,7 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
     fun attach(offer: Swap.Offer) {
         stop()
         val id = ++session
-        status.text = "Đang chuyển sang nhận..."
+        status.text = t("receiver_switching")
         val base = "https://${offer.host}:${offer.port}"
         thread {
             try {
@@ -230,7 +289,7 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
                 val context = Tls.client(certificate)
                 activity.runOnUiThread { if (id == session) start(Peer(base, offer.token, context), id) }
             } catch (_: Exception) {
-                show(id, "Không chuyển sang nhận được. Hãy ghép đôi lại.")
+                show(id, t("receiver_switch_error"))
             }
         }
     }
@@ -246,13 +305,13 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
                     val stream = open("${next.base}/video?token=${next.token}")
                     connection = stream
                     if (stream.responseCode == 401) {
-                        show(id, "Phiên đã hết hạn. Ghép đôi lại.")
+                        show(id, t("receiver_session_expired"))
                         break
                     }
-                    show(id, "Đang nhận hình")
+                    show(id, t("receiver_live"))
                     DataInputStream(BufferedInputStream(stream.inputStream)).use { read(it, id) }
                 } catch (_: Exception) {
-                    show(id, "Mất kết nối, đang thử lại...")
+                    show(id, t("receiver_reconnecting"))
                 }
                 if (id == session) Thread.sleep(1500)
             }
@@ -361,6 +420,8 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
         }
     }
 
+    fun isConnected(): Boolean = peer != null
+
     private var paused: Peer? = null
 
     /** Leaving the app stops playback but keeps the session for when it returns. */
@@ -387,6 +448,6 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
         audioConnection = null
         // Closing a socket is network work: keep it off the UI thread.
         thread { old.forEach { it.disconnect() } }
-        status.text = "Đã ngắt."
+        status.text = t("receiver_disconnected")
     }
 }

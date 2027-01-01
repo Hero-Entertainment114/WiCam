@@ -1,0 +1,2 @@
+# Optional Local WebRTC prototype. Requires Python 3.11+.
+aiortc==1.18.1

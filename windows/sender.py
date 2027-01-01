@@ -26,46 +26,31 @@ PORT = 8765
 DISCOVERY_PORT = 8766
 PIN_TTL = 600
 
-PAIR_PAGE = """<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WiCam · Xác minh phiên</title><body style="margin:0;background:#0b0f14;color:#f2f5f8;font:16px system-ui;padding:28px;max-width:560px;margin:auto">
-<h1 style="color:#6ee7c0">WiCam</h1><p>Ghép đôi an toàn · TLS · PIN dùng một lần</p>
-<label for="p">PIN 6 chữ số đang hiển thị trên máy phát</label><br><input id="p" inputmode="numeric" autocomplete="one-time-code" maxlength="8" style="box-sizing:border-box;width:100%;font-size:26px;padding:12px;margin:8px 0;background:#151c26;color:white;border:1px solid #344256;border-radius:10px">
-<p>Tạo mã phiên, rồi so sánh bốn lựa chọn với tab Gửi trên máy phát. Chọn mã được đánh dấu ◆ ở máy phát. Nếu danh sách không trùng nhau, hãy hủy.</p>
-<button id="begin" style="width:100%;padding:13px;border:0;border-radius:10px;background:#6ee7c0;color:#07120f;font-weight:700">Tạo 4 mã xác minh</button>
-<div id="choices" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0"></div>
-<button id="pair" disabled style="width:100%;padding:13px;border:0;border-radius:10px;background:#263446;color:#fff;font-weight:700">Xác minh và ghép đôi</button><p id="m" role="status" aria-live="polite"></p>
+PAIR_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WiCam · Secure pairing</title>
+<style>
+:root{color-scheme:dark;--bg:#080d14;--card:#111b28;--line:#26364a;--text:#edf4fb;--muted:#9aacc0;--accent:#69e3bf}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;padding:28px 16px;background:radial-gradient(ellipse at 50% -20%,#1c3444 0,transparent 55%),var(--bg);color:var(--text);font:16px system-ui,sans-serif}
+main{width:min(100%,520px);margin:5vh auto;background:var(--card);border:1px solid var(--line);border-radius:22px;padding:28px;box-shadow:0 22px 80px #0008}
+.brand{font-size:30px;font-weight:800;letter-spacing:-1px;color:var(--accent)}.eyebrow{color:var(--muted);font-size:12px;font-weight:700;letter-spacing:1.4px;text-transform:uppercase}
+h1{font-size:22px;margin:8px 0}p{color:var(--muted);line-height:1.55}label{display:block;margin:22px 0 7px;font-size:13px;font-weight:700}
+input{width:100%;border:1px solid var(--line);background:#0b121c;color:var(--text);border-radius:12px;padding:14px;font:700 24px ui-monospace,monospace;letter-spacing:5px;text-align:center}
+.code{margin:18px 0;padding:24px 12px;border:1px solid var(--line);background:#0a131e;border-radius:16px;text-align:center;font:800 28px ui-monospace,monospace;letter-spacing:2px}
+button{width:100%;border:0;border-radius:12px;padding:14px 16px;margin-top:9px;font-weight:750;font-size:15px;cursor:pointer;background:#24364a;color:var(--text)}button.primary{background:var(--accent);color:#06130f}button:disabled{opacity:.45;cursor:not-allowed}#step{font-size:12px;font-weight:800;letter-spacing:1px;color:var(--accent)}#message{min-height:26px;margin-top:16px;font-size:13px}
+</style><body><main><div class="brand">WiCam</div><div class="eyebrow">Secure device pairing</div><h1>Connect to this camera</h1>
+<p>Enter the six-digit PIN shown on the sending device. Then compare each candidate code with the single verification code displayed there. Every candidate is shown once, for up to four checks.</p>
+<label for="pin">6-digit PIN</label><input id="pin" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••">
+<button class="primary" id="begin">Start verification</button><div id="step"></div><div class="code" id="candidate">------</div>
+<button class="primary" id="match" disabled>Codes match</button><button id="next" disabled>They do not match · Next</button>
+<div id="message" role="status" aria-live="polite"></div></main>
 <script>
-let nonce='', choice=-1;
-const message=document.getElementById('m'), choices=document.getElementById('choices'), pairButton=document.getElementById('pair');
-function setMessage(value){message.textContent=value;}
-document.getElementById('begin').addEventListener('click', async function(){
-  try{
-    if(!window.crypto || !crypto.getRandomValues) throw new Error('Trình duyệt không hỗ trợ tạo nonce an toàn.');
-    const bytes=crypto.getRandomValues(new Uint8Array(16));
-    nonce=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join(''); choice=-1; pairButton.disabled=true; choices.replaceChildren();
-    const response=await fetch('/challenge?nonce='+nonce,{cache:'no-store'});
-    if(!response.ok) throw new Error('Không tạo được mã phiên. Hãy thử lại.');
-    const data=await response.json();
-    if(!Array.isArray(data.options)||data.options.length!==4) throw new Error('Thiếu bốn mã xác minh.');
-    data.options.forEach((value,index)=>{const button=document.createElement('button'); button.type='button'; button.textContent=value; button.style.cssText='padding:14px 8px;background:#151c26;color:#fff;border:1px solid #344256;border-radius:9px;font:700 18px monospace'; button.addEventListener('click',()=>{choice=index; Array.from(choices.children).forEach((item,i)=>item.style.borderColor=i===index?'#6ee7c0':'#344256'); pairButton.disabled=false;}); choices.appendChild(button);});
-    setMessage('Mã phiên có hiệu lực trong 60 giây. Chọn mã trùng với dấu ◆ trên máy phát.');
-  }catch(error){setMessage(error.message);}
-});
-pairButton.addEventListener('click',async function(){
-  try{
-    const code=document.getElementById('p').value.replace(/[^0-9]/g,'');
-    if(!nonce||choice<0) throw new Error('Hãy tạo mã phiên và chọn một mã trước.');
-    if(!/^[0-9]{6}$/.test(code)) throw new Error('PIN phải gồm đúng 6 chữ số.');
-    pairButton.disabled=true;
-    let response=await fetch('/challenge/verify?nonce='+nonce+'&choice='+choice,{cache:'no-store'});
-    if(!response.ok) throw new Error('Mã được chọn không trùng dấu ◆. Kết nối đã bị từ chối.');
-    response=await fetch('/pair?code='+code+'&nonce='+nonce,{cache:'no-store'});
-    if(!response.ok) throw new Error('PIN sai, hết hạn hoặc đã được sử dụng.');
-    const data=await response.json();
-    if(!data.browser_url) throw new Error('Thiết bị không trả về luồng hình ảnh.');
-    location.href=data.browser_url;
-  }catch(error){pairButton.disabled=false; setMessage(error.message);}
-});
+let nonce='',options=[],index=0,verified=false;
+const $=id=>document.getElementById(id),message=$('message');
+function say(text){message.textContent=text;}
+function showCandidate(){if(index>=options.length){$('candidate').textContent='—';$('step').textContent='';$('match').disabled=true;$('next').disabled=true;say('No matching code was found. Pairing has been cancelled.');return;}$('step').textContent='CHECK '+(index+1)+' OF 4';$('candidate').textContent=options[index];$('match').disabled=false;$('next').disabled=false;$('next').textContent=index===3?'No match · Finish':'No match · Next';}
+$('begin').addEventListener('click',async()=>{try{if(!window.crypto?.getRandomValues)throw new Error('Secure random generation is unavailable in this browser.');const bytes=crypto.getRandomValues(new Uint8Array(16));nonce=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');const response=await fetch('/challenge?nonce='+nonce,{cache:'no-store'});if(!response.ok)throw new Error('Could not create a verification session.');const data=await response.json();if(!Array.isArray(data.options)||data.options.length!==4)throw new Error('The device returned an invalid challenge.');options=data.options;index=0;verified=false;$('begin').disabled=true;showCandidate();say('Compare the code above with the code on the sending device.');}catch(error){say(error.message);$('begin').disabled=false;}});
+$('next').addEventListener('click',()=>{if(!nonce||verified)return;index++;showCandidate();});
+$('match').addEventListener('click',async()=>{try{if(!nonce||index>=4)throw new Error('Start a new verification first.');$('match').disabled=true;$('next').disabled=true;const response=await fetch('/challenge/verify?nonce='+nonce+'&choice='+index,{cache:'no-store'});if(!response.ok)throw new Error('The code did not match. Pairing was rejected.');verified=true;const pin=$('pin').value.replace(/[^0-9]/g,'');if(!/^[0-9]{6}$/.test(pin))throw new Error('Enter the six-digit PIN shown on the sending device.');const pair=await fetch('/pair?code='+pin+'&nonce='+nonce,{cache:'no-store'});if(!pair.ok)throw new Error('The PIN is invalid, expired, or already used.');const result=await pair.json();if(!result.browser_url)throw new Error('The device did not return a video stream.');location.href=result.browser_url;}catch(error){say(error.message);$('candidate').textContent='—';$('step').textContent='';$('match').disabled=true;$('next').disabled=true;$('begin').disabled=false;nonce='';options=[];index=0;verified=false;}});
 </script></body></html>"""
 
 
@@ -115,10 +100,9 @@ class SenderState:
             challenge = self.active_challenge
             if not challenge or challenge["expires"] < time.monotonic():
                 return ""
-            return "    ".join(
-                ("◆ " if index == challenge["answer_index"] else "  ") + value
-                for index, value in enumerate(challenge["options"])
-            )
+            # Only the sender sees the target. The receiver walks through the
+            # four candidate codes one at a time; it never sees a marked list.
+            return str(challenge["options"][challenge["answer_index"]])
 
     def verify_challenge(self, nonce: str, choice: int) -> bool:
         with self.lock:

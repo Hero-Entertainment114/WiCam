@@ -123,9 +123,12 @@ def test_browser_pairing_requires_nonce_challenge_before_pin(tmp_path) -> None:
         certificate = net.fetch_cert(base)
         net.pin(certificate)
         page = net.open(base + "/", timeout=3).read().decode("utf-8")
-        assert "Tạo 4 mã xác minh" in page
+        assert "Start verification" in page
+        assert "CHECK '+(index+1)+' OF 4" in page
+        assert "Codes match" in page
+        assert "No match · Next" in page
         assert "fetch('/challenge?nonce='+nonce" in page
-        assert "fetch('/challenge/verify?nonce='+nonce+'&choice='+choice" in page
+        assert "fetch('/challenge/verify?nonce='+nonce+'&choice='+index" in page
 
         nonce = "abcdef0123456789abcdef0123456789"
         challenge = build_session_challenge(certificate, nonce)

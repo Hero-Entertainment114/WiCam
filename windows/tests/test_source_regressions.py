@@ -96,7 +96,8 @@ def test_pairing_is_validated_off_the_ui_thread_and_has_explicit_status() -> Non
     assert "target=self._pair_worker" in PC_CLIENT
     assert 'self.messages.put(("paired"' in PC_CLIENT
     assert 'self.messages.put(("pair_error"' in PC_CLIENT
-    assert "PIN sẽ được xác thực" in PC_CLIENT
+    assert 'self.t("selected_wifi"' in PC_CLIENT
+    assert 'self.t("pairing_preparing")' in PC_CLIENT
 
 
 def test_pair_response_contains_obs_browser_source_endpoint() -> None:
@@ -148,14 +149,15 @@ def test_pairing_pin_is_normalized_and_endpoint_host_validated() -> None:
 
 def test_android_ui_is_scrollable_and_shows_pairing_instructions() -> None:
     assert "ScrollView(this)" in MAIN_ACTIVITY
-    assert "Trên WiCam PC, chọn USB ADB hoặc Wi-Fi" in MAIN_ACTIVITY
-    assert "PIN dùng một lần" in MAIN_ACTIVITY
-    assert "chọn mã được đánh dấu ◆" in MAIN_ACTIVITY
+    assert 'UiText.get(this, "pair_instructions")' in MAIN_ACTIVITY
+    assert 'UiText.get(this, "pin_label")' in MAIN_ACTIVITY
+    assert "securityChallengeDisplay" in MAIN_ACTIVITY
+    assert "Quét QR từ máy tính" in (ROOT / "android/app/src/main/java/com/plamezz/wicam/UiText.kt").read_text(encoding="utf-8")
 
 
 def test_video_profiles_include_smooth_and_high_detail_modes() -> None:
-    assert '"720p · 30 FPS · Mượt"' in MAIN_ACTIVITY
-    assert '"1080p · 20 FPS · Chất lượng"' in MAIN_ACTIVITY
+    assert '"quality_720_30"' in MAIN_ACTIVITY
+    assert '"quality_1080_20"' in MAIN_ACTIVITY
     assert "cameraInputFps" in STREAMING_SERVICE
 
 
@@ -170,8 +172,8 @@ def test_pairing_preflights_phone_health_before_pin_exchange() -> None:
     assert 'path == "/health"' in STREAMING_SERVICE
 
 def test_pairing_failure_explains_pin_expiry_and_network_errors() -> None:
-    assert "PIN không hợp lệ, đã dùng, hết hạn" in PC_CLIENT
-    assert "Kiểm tra cùng Wi-Fi" in PC_CLIENT
+    assert 'self.t("pair_error_pin")' in PC_CLIENT
+    assert 'self.t("pair_advice_wifi")' in PC_CLIENT
 
 
 def test_usb_pairing_accepts_only_loopback_or_phone_lan_host():
@@ -188,7 +190,9 @@ def test_windows_usb_transport_uses_adb_forward_and_dynamic_local_port():
     assert '"forward", "tcp:0", f"tcp:{remote_port}"' in adb_transport
     assert '"forward", "--remove", f"tcp:{handle.local_port}"' in adb_transport
     assert "release_all()" in PC_CLIENT
-    assert 'self.transport_var = tk.StringVar(value="Tự động (USB ưu tiên)")' in PC_CLIENT
+    assert 'self.transport_var = tk.StringVar(value=self.t("transport_auto"))' in PC_CLIENT
+    assert 'def _transport_id(self) -> str:' in PC_CLIENT
+    assert 'if mode in ("auto", "usb")' in PC_CLIENT
 
 
 def test_usb_transport_does_not_enable_tcpip_debugging_or_remove_all_forwards():
@@ -205,13 +209,14 @@ def test_usb_pair_worker_tracks_forward_until_disconnect_and_cleans_on_close():
 
 
 def test_android_ui_explains_usb_mode_without_wifi_ip():
-    assert "USB ADB vẫn có thể kết nối qua cáp" in MAIN_ACTIVITY
-    assert "sao chép URL OBS từ máy tính" in MAIN_ACTIVITY
-    assert "USB ADB vẫn dùng được dù không có Wi-Fi" in MAIN_ACTIVITY
+    ui_text = (ROOT / "android/app/src/main/java/com/plamezz/wicam/UiText.kt").read_text(encoding="utf-8")
+    assert '"network_usb_only" to' in ui_text
+    assert '"obs_url_missing" to' in ui_text
+    assert '"status_usb" to' in ui_text
 
 
 def test_connect_core_qr_flow_keeps_legacy_pin_and_tls_challenge():
-    assert "Quét QR từ WiCam PC" in MAIN_ACTIVITY
+    assert '"scan_qr" to' in (ROOT / "android/app/src/main/java/com/plamezz/wicam/UiText.kt").read_text(encoding="utf-8")
     assert "ConnectCore.parseInvite" in STREAMING_SERVICE
     assert 'path == "/qr/status"' in STREAMING_SERVICE
     assert 'path == "/pair/qr"' in STREAMING_SERVICE
@@ -228,8 +233,9 @@ def test_pairing_waits_for_android_server_to_become_ready():
 
 
 def test_usb_mode_mic_status_mentions_both_transports() -> None:
-    assert 'Microphone đang truyền qua Wi-Fi hoặc USB ADB.' in MAIN_ACTIVITY
-    assert 'Microphone đang truyền qua Wi-Fi.' not in MAIN_ACTIVITY
+    ui_text = (ROOT / "android/app/src/main/java/com/plamezz/wicam/UiText.kt").read_text(encoding="utf-8")
+    assert '"mic_streaming" to' in ui_text
+    assert "USB ADB" in ui_text
 
 
 def test_usb_readme_documents_stable_port_before_dynamic_fallback() -> None:
@@ -255,13 +261,15 @@ def test_windows_startup_repairs_missing_cryptography_dependency() -> None:
 
 def test_windows_sender_ui_reports_missing_tls_dependency() -> None:
     sender_ui = (ROOT / "windows/send_panel.py").read_text(encoding="utf-8")
-    assert "Thiếu thành phần mã hóa TLS" in sender_ui
+    assert 'self.t("tls_missing_title")' in sender_ui
+    assert 'self.t("restart_run_bat")' in sender_ui
     assert "messagebox.showerror" in sender_ui
 
 
 def test_desktop_ui_contains_studio_header_and_connection_state() -> None:
-    assert "CAMERA LINK  /  DESKTOP STUDIO" in PC_CLIENT
-    assert "LIVE PREVIEW" in PC_CLIENT
+    assert "WiCam Studio" in PC_CLIENT
+    assert "Connect with QR code" in (ROOT / "windows/i18n.py").read_text(encoding="utf-8")
+    assert 'heading(preview_header, "preview")' in PC_CLIENT
     assert "connection_state_var" in PC_CLIENT
 
 
@@ -298,7 +306,9 @@ def test_per_session_challenge_is_nonce_bound_and_shown_on_both_platforms() -> N
     assert "build_session_challenge" in (ROOT / "windows/security_challenge.py").read_text(encoding="utf-8")
     assert 'path == "/challenge"' in STREAMING_SERVICE
     assert 'path == "/challenge/verify"' in STREAMING_SERVICE
-    assert "CHỌN MÃ KHÁC BIỆT" in PC_CLIENT
+    assert 'self.t("challenge_step", current=index + 1)' in PC_CLIENT
+    assert "challenge_display()" in (ROOT / "windows/send_panel.py").read_text(encoding="utf-8")
+    assert "options[index]" in (ROOT / "windows/sender.py").read_text(encoding="utf-8")
 
 
 def test_audio_only_mode_requires_microphone_and_suppresses_video_endpoints() -> None:
@@ -311,11 +321,11 @@ def test_audio_only_mode_requires_microphone_and_suppresses_video_endpoints() ->
 def test_browser_pairing_pages_require_the_per_session_challenge() -> None:
     windows_page = (ROOT / "windows/sender.py").read_text(encoding="utf-8")
     assert "fetch('/challenge?nonce='+nonce" in windows_page
-    assert "fetch('/challenge/verify?nonce='+nonce+'&choice='+choice" in windows_page
-    assert "fetch('/pair?code='+code+'&nonce='+nonce" in windows_page
+    assert "fetch('/challenge/verify?nonce='+nonce+'&choice='+index" in windows_page
+    assert "fetch('/pair?code='+pin+'&nonce='+nonce" in windows_page
     assert "fetch('/pair?code='+encodeURIComponent(p.value))" not in windows_page
     assert "fetch('/challenge?nonce='+nonce" in STREAMING_SERVICE
-    assert "healthData.media_mode==='audio_only'" in STREAMING_SERVICE
+    assert "status.media_mode==='audio_only'" in STREAMING_SERVICE
 
 
 

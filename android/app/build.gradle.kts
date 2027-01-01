@@ -64,4 +64,6 @@ dependencies {
     implementation("androidx.camera:camera-view:1.6.2")
     implementation("androidx.lifecycle:lifecycle-service:2.9.4")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // Experimental Local WebRTC video transport (LAN only in this prototype).
+    implementation("io.github.webrtc-sdk:android:150.7871.10")
 }

@@ -10,6 +10,7 @@ import cv2
 from PIL import Image, ImageTk
 
 import platform
+from i18n import translate
 
 from sender import PORT, Sender, all_ips, open_firewall
 
@@ -18,35 +19,36 @@ TEXT, MUTED, ACCENT = "#f2f5f8", "#93a3b8", "#6ee7c0"
 
 
 class SendPanel(tk.Frame):
-    def __init__(self, parent: tk.Widget, on_switch) -> None:
-        super().__init__(parent, bg=BG, padx=18, pady=16)
+    def __init__(self, parent: tk.Widget, on_switch, language: str = "en") -> None:
+        super().__init__(parent, bg=BG, padx=22, pady=20)
+        self.language = language
         self.sender: Sender | None = None
         self.on_switch = on_switch
         self.peer: queue.Queue = queue.Queue()
         self.photo = None
         self.camera = tk.StringVar(value="0")
         self.mic = tk.BooleanVar(value=True)
-        self.info = tk.StringVar(value="Chưa phát.")
+        self.info = tk.StringVar(value=self.t("send_idle"))
         heading = tk.Frame(self, bg=BG)
         heading.pack(fill="x", pady=(0, 12))
-        tk.Label(heading, text="GỬI CAMERA TỪ MÁY TÍNH", bg=BG, fg=ACCENT,
-                 font=("Segoe UI", 9, "bold")).pack(anchor="w")
-        tk.Label(heading, text="Biến webcam và microphone của PC thành nguồn WiCam cho điện thoại.",
-                 bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w", pady=(3, 0))
+        tk.Label(heading, text=self.t("send_title").upper(), bg=BG, fg=ACCENT,
+                 font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        tk.Label(heading, text=self.t("send_caption"), bg=BG, fg=MUTED,
+                 font=("Segoe UI", 10), wraplength=820, justify="left").pack(anchor="w", pady=(4, 0))
 
         controls = tk.Frame(self, bg=CARD, padx=14, pady=12)
         controls.pack(fill="x", pady=(0, 12))
-        tk.Label(controls, text="Camera", bg=CARD, fg=MUTED, font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(controls, text=self.t("camera"), bg=CARD, fg=MUTED, font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Combobox(controls, textvariable=self.camera, values=["0", "1", "2", "3"], width=5,
                      state="readonly").grid(row=1, column=0, sticky="ew", pady=(5, 0), padx=(0, 12))
-        ttk.Checkbutton(controls, text="Gửi microphone mặc định", variable=self.mic).grid(
+        ttk.Checkbutton(controls, text=self.t("send_mic"), variable=self.mic).grid(
             row=1, column=1, sticky="w", padx=6, pady=(5, 0))
-        self.button = ttk.Button(controls, text="Bắt đầu gửi", style="Accent.TButton", command=self.toggle)
+        self.button = ttk.Button(controls, text=self.t("start_send"), style="Accent.TButton", command=self.toggle)
         self.button.grid(row=1, column=3, sticky="e", padx=(8, 0))
-        ttk.Button(controls, text="⇄ Đảo chiều", command=self.request_swap).grid(row=1, column=2, sticky="e", padx=6)
+        ttk.Button(controls, text=self.t("switch"), command=self.request_swap).grid(row=1, column=2, sticky="e", padx=6)
         controls.grid_columnconfigure(1, weight=1)
         if platform.system() == "Windows":
-            ttk.Button(controls, text="Thiết lập tường lửa", command=self.allow_firewall).grid(
+            ttk.Button(controls, text=self.t("firewall"), command=self.allow_firewall).grid(
                 row=0, column=2, columnspan=2, sticky="e")
 
         info_card = tk.Frame(self, bg=CARD, padx=14, pady=10)
@@ -54,21 +56,27 @@ class SendPanel(tk.Frame):
         self.info_label = tk.Label(info_card, textvariable=self.info, bg=CARD, fg=ACCENT,
                                    font=("Segoe UI", 10), justify="left", anchor="w")
         self.info_label.pack(fill="x")
-        self.view = tk.Label(self, bg="#05080c", fg=MUTED, text="CHƯA CÓ TÍN HIỆU",
+        self.view = tk.Label(self, bg="#05080c", fg=MUTED, text=self.t("no_signal").upper(),
                              font=("Segoe UI", 15, "bold"))
         self.view.pack(fill="both", expand=True)
         self.view.pack_propagate(False)
 
+    def t(self, key: str, **values: object) -> str:
+        return translate(self.language, key, **values)
+
+    def set_language(self, language: str) -> None:
+        self.language = language
+
     def allow_firewall(self) -> None:
         try:
             open_firewall()
-            self.info.set("Đã gửi lệnh mở tường lửa. Hãy thử lại từ máy khác.")
+            self.info.set(self.t("send_firewall"))
         except Exception as error:
-            self.info.set(f"Không mở được tường lửa: {error}")
+            self.info.set(self.t("firewall_error", error=error))
 
     def request_swap(self) -> None:
         if not self.sender or time.monotonic() - self.sender.state.last_poll > 4:
-            self.info.set("Chưa có máy WiCam nào đang nhận (trình duyệt không đảo chiều được).")
+            self.info.set(self.t("send_no_receiver"))
             return
         self.sender.state.swap_requested = True
 
@@ -83,15 +91,15 @@ class SendPanel(tk.Frame):
             self.info.set(detail)
             if "cryptography" in detail.lower():
                 messagebox.showerror(
-                    "Thiếu thành phần mã hóa TLS",
-                    detail + "\n\nSau khi cài đặt, mở lại WiCam bằng run.bat.",
+                    self.t("tls_missing_title"),
+                    detail + "\n\n" + self.t("restart_run_bat"),
                     parent=self.winfo_toplevel(),
                 )
             else:
-                messagebox.showerror("Không thể bắt đầu gửi", detail, parent=self.winfo_toplevel())
+                messagebox.showerror(self.t("send_start_error_title"), detail, parent=self.winfo_toplevel())
             return
         self.sender.state.on_switch = self.peer.put
-        self.button.configure(text="Dừng gửi")
+        self.button.configure(text=self.t("stop_send"))
         self.refresh()
 
     def refresh(self) -> None:
@@ -102,17 +110,17 @@ class SendPanel(tk.Frame):
             self.on_switch(self.peer.get())
             return
         if not sender.thread.is_alive():
-            message = sender.error or "Đã dừng."
+            message = sender.error or self.t("send_stopped")
             self.stop()
             self.info.set(message)
             return
         addresses = "\n".join(f"https://{ip}:{PORT}" for ip in all_ips())
         challenge_display = sender.state.challenge_display()
         challenge_text = (
-            "\nMÃ PHIÊN · ◆ là mã khác biệt\n" + challenge_display
-            if challenge_display else "\nMã phiên 4 lựa chọn sẽ xuất hiện khi thiết bị khác yêu cầu kết nối."
+            "\n" + self.t("send_code_label") + "\n" + challenge_display
+            if challenge_display else "\n" + self.t("send_code_wait")
         )
-        self.info.set(f"Mở trên máy khác (cùng mạng):\n{addresses}\nPIN: {sender.state.pin}"
+        self.info.set(f"{self.t('send_open')}\n{addresses}\n{self.t('send_code')} {sender.state.pin}"
                       f"{challenge_text}\n{sender.error}")
         if sender.preview is not None and self.view.winfo_ismapped():
             image = Image.fromarray(cv2.cvtColor(sender.preview, cv2.COLOR_BGR2RGB))
@@ -125,6 +133,6 @@ class SendPanel(tk.Frame):
         sender, self.sender = self.sender, None
         if sender:
             sender.stop()
-        self.button.configure(text="Bắt đầu gửi")
+        self.button.configure(text=self.t("start_send"))
         self.view.configure(image="")
-        self.info.set("Chưa phát.")
+        self.info.set(self.t("send_idle"))

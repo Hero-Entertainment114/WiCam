@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import urllib.request
@@ -18,6 +19,16 @@ from pathlib import Path
 from typing import Iterable
 
 REMOTE_PORT = 8765
+
+
+def application_data_dir() -> Path:
+    """Return a writable persistent location for downloaded ADB tools."""
+    if getattr(sys, "frozen", False):
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WiCam"
+    else:
+        base = Path(__file__).resolve().parent
+    base.mkdir(parents=True, exist_ok=True)
+    return base
 
 
 class AdbError(RuntimeError):
@@ -88,7 +99,7 @@ class AdbManager:
                 candidates.append(str(Path(root) / "platform-tools" / ("adb.exe" if os.name == "nt" else "adb")))
 
         exe = "adb.exe" if os.name == "nt" else "adb"
-        folders = [Path(__file__).resolve().parent / "platform-tools"]
+        folders = [application_data_dir() / "platform-tools"]
         if os.name == "nt":
             folders += [Path.home() / "Downloads" / "platform-tools", Path("C:/platform-tools")]
         candidates += [str(folder / exe) for folder in folders]
@@ -264,7 +275,7 @@ PLATFORM_TOOLS_URL = "https://dl.google.com/android/repository/platform-tools-la
 
 def download_platform_tools() -> Path:
     """Fetch Google's official Platform-Tools into this folder (Windows)."""
-    target = Path(__file__).resolve().parent
+    target = application_data_dir()
     with tempfile.TemporaryDirectory() as temp:
         archive = Path(temp) / "platform-tools.zip"
         with urllib.request.urlopen(PLATFORM_TOOLS_URL, timeout=30) as response, archive.open("wb") as output:
