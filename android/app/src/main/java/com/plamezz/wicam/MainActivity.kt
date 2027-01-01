@@ -31,6 +31,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 class MainActivity : ComponentActivity() {
     private companion object {
@@ -56,8 +58,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var statusView: TextView
     private lateinit var addressView: TextView
     private lateinit var pairingCodeView: TextView
+    private lateinit var securityChallengeView: TextView
     private lateinit var performanceView: TextView
     private lateinit var adaptiveButton: Button
+    private lateinit var modeButton: Button
     private lateinit var micButton: Button
     private lateinit var lensButton: Button
     private lateinit var qualityButton: Button
@@ -78,6 +82,7 @@ class MainActivity : ComponentActivity() {
     private var streamingService: StreamingService? = null
     private var isBound = false
     private var micEnabled = false
+    private var audioOnlyMode = false
     private var currentPresetIndex = 0
     private var adaptiveQualityEnabled = true
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -95,6 +100,14 @@ class MainActivity : ComponentActivity() {
     private var enableMicAfterPermission = false
     private var micEnableRetryScheduled = false
     private var micEnableRetryCount = 0
+    private var pendingConnectQrContents: String? = null
+    private var pendingQrScannerResume = false
+
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        pendingConnectQrContents = result.contents
+        pendingQrScannerResume = true
+        finishPendingQrScan()
+    }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -107,6 +120,7 @@ class MainActivity : ComponentActivity() {
             micEnabled = streamingService?.isMicEnabled == true
             updateUiFromService()
             applyPendingMicrophoneEnable()
+            finishPendingQrScan()
         }
         override fun onServiceDisconnected(name: ComponentName?) {
             streamingService = null
@@ -119,6 +133,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         currentPresetIndex = settings().getInt("quality", 0).coerceIn(videoPresets.indices)
         adaptiveQualityEnabled = settings().getBoolean("adaptive", true)
+        audioOnlyMode = settings().getBoolean("audio_only", false)
         updater = Updater(this)
         buildUi()
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, uiHandler)
@@ -175,6 +190,8 @@ class MainActivity : ComponentActivity() {
         }, spaced(8))
         performanceView = label("", 11f, MUTED).apply { gravity = Gravity.CENTER }
         root.addView(performanceView, spaced(2))
+        modeButton = tile("Chế độ: Camera + microphone") { toggleMediaMode() }
+        root.addView(modeButton, spaced(8))
 
         streamButton = tile("Bắt đầu phát") { toggleStreaming() }
         micButton = tile("Bật microphone") { toggleMicrophone() }
@@ -202,8 +219,13 @@ class MainActivity : ComponentActivity() {
             typeface = android.graphics.Typeface.MONOSPACE; gravity = Gravity.CENTER; letterSpacing = 0.2f
         }
         pairing.addView(pairingCodeView, spaced(4))
-        pairing.addView(label("Mã bảo mật (đối chiếu khi ghép đôi): ${Tls.code}", 13f, TEXT, true))
-        pairing.addView(label("Trên WiCam PC, chọn USB ADB hoặc Wi-Fi, nhập 6 số này rồi nhấn Ghép đôi. PIN chỉ dùng một lần.", 12f, MUTED))
+        pairing.addView(label("XÁC MINH PHIÊN · 4 MÃ THAY ĐỔI MỖI LẦN", 12f, TEXT, true), spaced(8))
+        securityChallengeView = label(
+            "Chờ thiết bị khác yêu cầu kết nối. Bốn mã phiên sẽ xuất hiện tại đây.",
+            13f, ACCENT, true
+        ).apply { typeface = android.graphics.Typeface.MONOSPACE; gravity = Gravity.CENTER; setPadding(dp(4), dp(10), dp(4), dp(10)) }
+        pairing.addView(securityChallengeView, spaced(4))
+        pairing.addView(label("Wi-Fi: trên WiCam PC chọn Kết nối nhanh bằng QR, sau đó quét mã tại đây và xác nhận tên máy tính. Trên WiCam PC, chọn USB ADB hoặc Wi-Fi; USB ADB và phiên bản cũ vẫn dùng PIN dùng một lần và chọn mã được đánh dấu ◆ trong bốn mã xác minh như trước.", 12f, MUTED))
         addressView = label("Đang kiểm tra địa chỉ mạng...", 12f, TEXT)
         pairing.addView(addressView, spaced(6))
         pairing.addView(pair(
@@ -211,6 +233,7 @@ class MainActivity : ComponentActivity() {
             tile("Tạo PIN mới") {
                 if (streamingService?.renewPairingCode() != null) render() else toast("Dịch vụ chưa sẵn sàng.")
             }), spaced(8))
+        pairing.addView(tile("Quét QR từ WiCam PC") { startConnectQrScan() }, spaced(8))
         pairing.addView(tile("Sao chép URL cho OBS") { copyUrl() }, spaced(8))
         root.addView(pairing, spaced(12))
 
@@ -259,6 +282,64 @@ class MainActivity : ComponentActivity() {
         else toast("Chưa bật được camera để đảo chiều.")
     }
 
+    private fun startConnectQrScan() {
+        val service = streamingService
+        if (service == null) {
+            toast("WiCam đang khởi tạo. Hãy thử lại sau.")
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            ensurePermissionsAndStart()
+            toast("Cần cấp quyền camera để quét QR.")
+            return
+        }
+        if (!service.pauseCameraForQrScan()) {
+            toast("Hãy ngắt phiên camera hiện tại trước khi quét QR.")
+            return
+        }
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Quét mã WiCam Connect trên máy tính")
+            setBeepEnabled(false)
+            setOrientationLocked(false)
+            setBarcodeImageEnabled(false)
+        }
+        qrScanLauncher.launch(options)
+    }
+
+    private fun finishPendingQrScan() {
+        val service = streamingService ?: return
+        val raw = pendingConnectQrContents
+        if (raw.isNullOrBlank()) {
+            if (pendingQrScannerResume) {
+                pendingQrScannerResume = false
+                service.resumeCameraAfterQrScan()
+            }
+            return
+        }
+        pendingConnectQrContents = null
+        pendingQrScannerResume = false
+        try {
+            val invite = service.parseConnectInvite(raw)
+            AlertDialog.Builder(this)
+                .setTitle("Xác nhận WiCam Connect")
+                .setMessage("Máy tính \"${invite.desktopName}\" đang yêu cầu ghép đôi.\n\nĐịa chỉ: ${invite.host}:${invite.port}\nMã mời có hiệu lực ngắn hạn và chỉ dùng một lần. Chỉ chấp nhận nếu bạn đang tự ghép đôi với máy tính này.")
+                .setNegativeButton("Từ chối", null)
+                .setPositiveButton("Cho phép ghép đôi") { _, _ ->
+                    if (service.approveConnectInvite(invite)) {
+                        toast("Đã xác nhận QR. Hoàn tất mã xác minh trên WiCam PC.")
+                    } else {
+                        toast("Mã QR đã dùng, hết hạn hoặc không hợp lệ.")
+                    }
+                }
+                .setOnDismissListener { service.resumeCameraAfterQrScan() }
+                .show()
+        } catch (error: Exception) {
+            service.resumeCameraAfterQrScan()
+            toast(error.message ?: "Mã QR không hợp lệ.")
+        }
+    }
+
     private fun chooseQuality() {
         AlertDialog.Builder(this)
             .setTitle("Chất lượng phát")
@@ -277,12 +358,27 @@ class MainActivity : ComponentActivity() {
         val live = service.isStreaming
         liveBadge.text = if (live) "● LIVE" else "● OFF"
         liveBadge.setTextColor(if (live) ACCENT else MUTED)
-        performanceView.text = if (live) service.performanceSummary() else ""
-        streamButton.text = if (live) "■ Dừng phát" else "▶ Bắt đầu phát"
+        if (service.isStreaming) audioOnlyMode = service.isAudioOnly
+        modeButton.text = if (audioOnlyMode) "Chế độ: Chỉ truyền âm thanh" else "Chế độ: Camera + microphone"
+        paint(modeButton, if (audioOnlyMode) ON else TILE)
+        previewView.visibility = if (audioOnlyMode) View.GONE else View.VISIBLE
+        zoomBar.visibility = if (audioOnlyMode) View.GONE else View.VISIBLE
+        performanceView.text = if (audioOnlyMode && live) "AUDIO ONLY · Không khởi tạo hoặc truyền hình ảnh" else if (live) service.performanceSummary() else ""
+        streamButton.text = if (live) "■ Dừng phát" else if (audioOnlyMode) "▶ Bắt đầu truyền âm thanh" else "▶ Bắt đầu phát camera"
         paint(streamButton, if (live) DANGER else ON)
         micEnabled = service.isMicEnabled
-        micButton.text = if (micEnabled) "Tắt microphone" else "Bật microphone"
+        micButton.text = when {
+            audioOnlyMode -> "Microphone bắt buộc"
+            micEnabled -> "Tắt microphone"
+            else -> "Bật microphone"
+        }
+        micButton.isEnabled = !audioOnlyMode
+        micButton.alpha = if (audioOnlyMode) 0.72f else 1.0f
         paint(micButton, if (micEnabled) ON else CARD)
+        listOf(lensButton, torchButton, qualityButton, adaptiveButton).forEach { button ->
+            button.isEnabled = !audioOnlyMode
+            button.alpha = if (audioOnlyMode) 0.42f else 1.0f
+        }
         lensButton.text = if (service.isFrontCamera) "Camera trước" else "Camera sau"
         torchButton.text = if (service.isTorchOn) "Đèn flash: BẬT" else "Đèn flash: TẮT"
         paint(torchButton, if (service.isTorchOn) ON else CARD)
@@ -290,12 +386,17 @@ class MainActivity : ComponentActivity() {
         adaptiveButton.text = if (adaptiveQualityEnabled) "Tự tối ưu: BẬT" else "Tự tối ưu: TẮT"
         paint(adaptiveButton, if (adaptiveQualityEnabled) ON else CARD)
         statusView.text = when {
-            !live -> "Đang dừng. Nhấn Bắt đầu phát để kết nối lại."
-            micEnabled -> "Microphone đang truyền qua Wi-Fi hoặc USB ADB."
-            service.videoUrl.isNotBlank() -> "Đang phát · kết nối qua Wi-Fi hoặc USB ADB."
+            !live -> "Đang dừng. Nhấn nút phát để kết nối lại."
+            audioOnlyMode && micEnabled -> "Chỉ microphone đang truyền qua Wi-Fi hoặc USB ADB."
+            audioOnlyMode -> "Chế độ âm thanh đang bật nhưng microphone chưa hoạt động."
+            micEnabled -> "Camera và microphone đang truyền qua Wi-Fi hoặc USB ADB."
+            service.videoUrl.isNotBlank() -> "Camera đang phát · kết nối qua Wi-Fi hoặc USB ADB."
             else -> "Đang phát · USB ADB vẫn dùng được dù không có Wi-Fi."
         }
         updatePairingDisplay(service)
+        securityChallengeView.text = service.securityChallengeDisplay.ifBlank {
+            "Chưa có yêu cầu xác minh phiên mới."
+        }
     }
 
     private fun settings() = getSharedPreferences("wicam", MODE_PRIVATE)
@@ -322,7 +423,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun ensurePermissionsAndStart() {
-        val required = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        val required = mutableListOf(
+            if (audioOnlyMode) Manifest.permission.RECORD_AUDIO else Manifest.permission.CAMERA
+        )
         if (Build.VERSION.SDK_INT >= 33) required.add(Manifest.permission.POST_NOTIFICATIONS)
         val missing = required.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
@@ -335,9 +438,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handlePermissionResult(result: Map<String, Boolean>) {
-        if (!hasCameraPermission()) {
+        if (audioOnlyMode && !hasMicrophonePermission()) {
             enableMicAfterPermission = false
-            statusView.text = "Cần quyền Camera để khởi động WiCam."
+            statusView.text = "Chế độ chỉ âm thanh cần quyền Microphone."
+            return
+        }
+        if (!audioOnlyMode && !hasCameraPermission()) {
+            enableMicAfterPermission = false
+            statusView.text = "Cần quyền Camera để khởi động chế độ hình ảnh."
             return
         }
 
@@ -354,12 +462,8 @@ class MainActivity : ComponentActivity() {
             startStreamingService()
         }
 
-        if (!hasMicrophonePermission()) {
-            Toast.makeText(
-                this,
-                "Chưa cấp quyền microphone. Hình ảnh vẫn hoạt động bình thường.",
-                Toast.LENGTH_LONG
-            ).show()
+        if (!audioOnlyMode && !hasMicrophonePermission()) {
+            Toast.makeText(this, "Chưa cấp quyền microphone. Camera vẫn hoạt động bình thường.", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -415,10 +519,11 @@ class MainActivity : ComponentActivity() {
     private fun startStreamingService() {
         val intent = Intent(this, StreamingService::class.java)
             .setAction(StreamingService.ACTION_START)
+            .putExtra(StreamingService.EXTRA_AUDIO_ONLY, audioOnlyMode)
         try {
             ContextCompat.startForegroundService(this, intent)
             if (!isBound) isBound = bindService(intent, connection, Context.BIND_AUTO_CREATE)
-            statusView.text = "Đang bật camera và máy chủ Wi-Fi / USB..."
+            statusView.text = if (audioOnlyMode) "Đang bật microphone và máy chủ Wi-Fi / USB..." else "Đang bật camera và máy chủ Wi-Fi / USB..."
             streamButton.text = "Đang khởi động..."
             uiHandler.postDelayed({
                 if (!isFinishing) {
@@ -441,6 +546,22 @@ class MainActivity : ComponentActivity() {
         render()
     }
 
+    private fun toggleMediaMode() {
+        audioOnlyMode = !audioOnlyMode
+        settings().edit().putBoolean("audio_only", audioOnlyMode).apply()
+        val service = streamingService
+        val restartStreaming = service?.isStreaming == true
+        // Stop first so render() cannot mirror the old service mode over the user's new choice.
+        if (restartStreaming) service?.stopStreamingNow()
+        render()
+        if (restartStreaming) {
+            statusView.text = "Đang đổi chế độ truyền..."
+            uiHandler.postDelayed({
+                if (!isFinishing) ensurePermissionsAndStart()
+            }, 450L)
+        }
+    }
+
     private fun applyVideoPreset() {
         val preset = videoPresets[currentPresetIndex]
         streamingService?.setVideoQuality(preset.width, preset.height, preset.fps, preset.jpegQuality)
@@ -450,6 +571,10 @@ class MainActivity : ComponentActivity() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     private fun toggleMicrophone() {
+        if (audioOnlyMode) {
+            Toast.makeText(this, "Microphone là nguồn bắt buộc trong chế độ chỉ âm thanh.", Toast.LENGTH_SHORT).show()
+            return
+        }
         val service = streamingService
         if (service == null) {
             Toast.makeText(this, "Dịch vụ camera chưa sẵn sàng.", Toast.LENGTH_SHORT).show()

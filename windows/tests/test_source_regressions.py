@@ -45,7 +45,7 @@ def test_activity_background_does_not_stop_streaming_service() -> None:
 
 def test_background_switches_to_analysis_only_and_restores_preview() -> None:
     start = STREAMING_SERVICE.index("fun setPreviewSurfaceProvider(")
-    end = STREAMING_SERVICE.index("fun switchCamera()", start)
+    end = STREAMING_SERVICE.index("/** Release CameraX", start)
     method = STREAMING_SERVICE[start:end]
     assert "provider == null" in method
     assert "previewUseCase?.setSurfaceProvider(null)" in method
@@ -105,8 +105,10 @@ def test_pair_response_contains_obs_browser_source_endpoint() -> None:
 
 
 def test_pair_exchange_is_atomic_and_one_time() -> None:
-    assert 'pairingExchangeProvider = { code, requestHost -> exchangePairingCode(code, requestHost) }' in STREAMING_SERVICE
-    assert 'private fun exchangePairingCode(candidate: String, requestHost: String?): String?' in STREAMING_SERVICE
+    assert 'pairingExchangeProvider = { code, requestHost, nonce -> exchangePairingCode(code, requestHost, nonce) }' in STREAMING_SERVICE
+    assert 'private fun exchangePairingCode(candidate: String, requestHost: String?, nonce: String): String?' in STREAMING_SERVICE
+    assert 'challenge.verified' in STREAMING_SERVICE
+    assert 'challenge.nonce != nonce' in STREAMING_SERVICE
     assert 'pairingBaseUrlFromHost(requestHost)' in STREAMING_SERVICE
     assert 'pairingResultProvider' not in STREAMING_SERVICE
     assert 'pairingProvider' not in STREAMING_SERVICE
@@ -147,7 +149,8 @@ def test_pairing_pin_is_normalized_and_endpoint_host_validated() -> None:
 def test_android_ui_is_scrollable_and_shows_pairing_instructions() -> None:
     assert "ScrollView(this)" in MAIN_ACTIVITY
     assert "Trên WiCam PC, chọn USB ADB hoặc Wi-Fi" in MAIN_ACTIVITY
-    assert "PIN chỉ dùng một lần" in MAIN_ACTIVITY
+    assert "PIN dùng một lần" in MAIN_ACTIVITY
+    assert "chọn mã được đánh dấu ◆" in MAIN_ACTIVITY
 
 
 def test_video_profiles_include_smooth_and_high_detail_modes() -> None:
@@ -207,6 +210,17 @@ def test_android_ui_explains_usb_mode_without_wifi_ip():
     assert "USB ADB vẫn dùng được dù không có Wi-Fi" in MAIN_ACTIVITY
 
 
+def test_connect_core_qr_flow_keeps_legacy_pin_and_tls_challenge():
+    assert "Quét QR từ WiCam PC" in MAIN_ACTIVITY
+    assert "ConnectCore.parseInvite" in STREAMING_SERVICE
+    assert 'path == "/qr/status"' in STREAMING_SERVICE
+    assert 'path == "/pair/qr"' in STREAMING_SERVICE
+    assert "connectSessions.consume(ticket)" in STREAMING_SERVICE
+    assert "expected_fingerprint" in PC_CLIENT
+    assert "make_qr_image" in PC_CLIENT
+    assert "build_session_challenge" in PC_CLIENT
+
+
 def test_pairing_waits_for_android_server_to_become_ready():
     assert "health_deadline = time.monotonic() + 8.0" in PC_CLIENT
     assert "self.closing.wait(0.4)" in PC_CLIENT
@@ -260,6 +274,16 @@ def test_camera_frame_timestamp_is_visible_to_watchdog_thread() -> None:
     assert "@Volatile private var lastCameraFrameAtMs = 0L" in STREAMING_SERVICE
 
 
+def test_android_updater_uses_atomic_cancel_flag_not_local_volatile() -> None:
+    updater = (ANDROID_APP / "java/com/plamezz/wicam/Updater.kt").read_text(encoding="utf-8")
+    assert "import java.util.concurrent.atomic.AtomicBoolean" in updater
+    assert "val cancelled = AtomicBoolean(false)" in updater
+    assert ".setNegativeButton(\"Hủy\") { _, _ -> cancelled.set(true) }" in updater
+    assert "while (!cancelled.get())" in updater
+    assert "if (cancelled.get()) return@thread" in updater
+    assert "@Volatile var cancelled" not in updater
+
+
 def test_release_workflow_validates_all_signing_secrets_before_release_build() -> None:
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     block = workflow.split("- name: Restore and validate release signing key", 1)[1].split("- name:", 1)[0]
@@ -267,3 +291,35 @@ def test_release_workflow_validates_all_signing_secrets_before_release_build() -
         assert secret in block
     assert "keytool -list" in block
 
+
+
+def test_per_session_challenge_is_nonce_bound_and_shown_on_both_platforms() -> None:
+    assert "WiCam-Session-Check-v1" in (ROOT / "android/app/src/main/java/com/plamezz/wicam/Tls.kt").read_text(encoding="utf-8")
+    assert "build_session_challenge" in (ROOT / "windows/security_challenge.py").read_text(encoding="utf-8")
+    assert 'path == "/challenge"' in STREAMING_SERVICE
+    assert 'path == "/challenge/verify"' in STREAMING_SERVICE
+    assert "CHỌN MÃ KHÁC BIỆT" in PC_CLIENT
+
+
+def test_audio_only_mode_requires_microphone_and_suppresses_video_endpoints() -> None:
+    assert "EXTRA_AUDIO_ONLY" in MAIN_ACTIVITY
+    assert 'if (audioOnlyMode) "" else' in STREAMING_SERVICE
+    assert 'put("media_mode", if (audioOnlyMode) "audio_only"' in STREAMING_SERVICE
+    assert "Chế độ chỉ âm thanh cần quyền microphone" in STREAMING_SERVICE
+
+
+def test_browser_pairing_pages_require_the_per_session_challenge() -> None:
+    windows_page = (ROOT / "windows/sender.py").read_text(encoding="utf-8")
+    assert "fetch('/challenge?nonce='+nonce" in windows_page
+    assert "fetch('/challenge/verify?nonce='+nonce+'&choice='+choice" in windows_page
+    assert "fetch('/pair?code='+code+'&nonce='+nonce" in windows_page
+    assert "fetch('/pair?code='+encodeURIComponent(p.value))" not in windows_page
+    assert "fetch('/challenge?nonce='+nonce" in STREAMING_SERVICE
+    assert "healthData.media_mode==='audio_only'" in STREAMING_SERVICE
+
+
+
+def test_audio_only_mode_switch_stops_old_service_before_rendering_new_mode() -> None:
+    method = MAIN_ACTIVITY.split("private fun toggleMediaMode()", 1)[1].split("private fun applyVideoPreset()", 1)[0]
+    assert method.index("service?.stopStreamingNow()") < method.index("\n        render()")
+    assert "settings().edit().putBoolean(\"audio_only\", audioOnlyMode).apply()" in method

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 OWNER = "Hero-Entertainment114"
 REPO = "WiCam"
-CURRENT_VERSION = "1.6.3"
+CURRENT_VERSION = "1.6.4"
 API_URL = f"https://api.github.com/repos/{OWNER}/{REPO}/releases/latest"
 RELEASES_URL = f"https://github.com/{OWNER}/{REPO}/releases/latest"
 

@@ -107,8 +107,13 @@ class SendPanel(tk.Frame):
             self.info.set(message)
             return
         addresses = "\n".join(f"https://{ip}:{PORT}" for ip in all_ips())
-        self.info.set(f"Mở trên máy khác (cùng mạng):\n{addresses}\nPIN: {sender.state.pin}\n"
-                      f"Mã bảo mật: {sender.code}\n{sender.error}")
+        challenge_display = sender.state.challenge_display()
+        challenge_text = (
+            "\nMÃ PHIÊN · ◆ là mã khác biệt\n" + challenge_display
+            if challenge_display else "\nMã phiên 4 lựa chọn sẽ xuất hiện khi thiết bị khác yêu cầu kết nối."
+        )
+        self.info.set(f"Mở trên máy khác (cùng mạng):\n{addresses}\nPIN: {sender.state.pin}"
+                      f"{challenge_text}\n{sender.error}")
         if sender.preview is not None and self.view.winfo_ismapped():
             image = Image.fromarray(cv2.cvtColor(sender.preview, cv2.COLOR_BGR2RGB))
             image.thumbnail((max(320, self.view.winfo_width()), max(180, self.view.winfo_height())))

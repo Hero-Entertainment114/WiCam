@@ -31,6 +31,7 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.Proxy
 import java.net.URL
+import java.security.SecureRandom
 import kotlin.concurrent.thread
 
 /** Shows video sent by another WiCam device (phone or computer) on the same network. */
@@ -129,7 +130,7 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
             return
         }
         val id = ++session
-        status.text = "Đang xác minh máy phát..."
+        status.text = "Đang tạo mã xác minh phiên..."
         thread {
             try {
                 var der: ByteArray? = null
@@ -140,26 +141,60 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
                         .use { it.startHandshake() }
                 }
                 val certificate = checkNotNull(der)
+                val context = Tls.client(certificate)
+                tls = context
+                val nonceBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                val nonce = nonceBytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+                val expected = Tls.sessionChallenge(certificate, nonce)
+                val challengeResponse = open("https://$host:8765/challenge?nonce=$nonce")
+                if (challengeResponse.responseCode != 200) throw IllegalStateException("Máy gửi không tạo được mã phiên.")
+                val challengeJson = JSONObject(challengeResponse.inputStream.bufferedReader().use { it.readText() })
+                val optionsJson = challengeJson.optJSONArray("options") ?: throw IllegalStateException("Thiếu bốn mã xác minh.")
+                val options = (0 until optionsJson.length()).map { optionsJson.getString(it) }
+                if (options != expected.options) {
+                    throw SecurityException("Bốn mã phiên không trùng với chứng chỉ TLS. Hãy dừng kết nối.")
+                }
                 activity.runOnUiThread {
                     if (id != session) return@runOnUiThread
+                    val selected = intArrayOf(-1)
                     AlertDialog.Builder(activity)
-                        .setTitle("Xác minh mã bảo mật")
-                        .setMessage(Tls.codeFor(certificate) + "\n\nMã này có giống hệt mã trên máy đang gửi không?")
-                        .setPositiveButton("Giống") { _, _ -> tls = Tls.client(certificate); pair(host, code, id) }
-                        .setNegativeButton("Không") { _, _ -> status.text = "Đã hủy." }
+                        .setTitle("Chọn mã khác biệt")
+                        .setMessage("Trên WiCam đang gửi, một mã được đánh dấu ◆. Đối chiếu bốn mã, sau đó chọn mã được đánh dấu ở bên kia. Nếu danh sách không trùng, hãy hủy.")
+                        .setSingleChoiceItems(options.toTypedArray(), -1) { _, which -> selected[0] = which }
+                        .setPositiveButton("Xác minh") { _, _ ->
+                            if (selected[0] !in 0..3) {
+                                show(id, "Chưa chọn mã. Kết nối đã hủy.")
+                            } else {
+                                verifyChallengeAndPair(host, code, nonce, selected[0], id)
+                            }
+                        }
+                        .setNegativeButton("Hủy") { _, _ -> show(id, "Đã hủy xác minh.") }
                         .show()
                 }
-            } catch (_: Exception) {
-                show(id, "Không kết nối được. Kiểm tra cùng Wi-Fi và địa chỉ.")
+            } catch (error: Exception) {
+                show(id, "Xác minh thất bại: ${error.localizedMessage ?: "lỗi kết nối"}")
             }
         }
     }
 
-    private fun pair(host: String, code: String, id: Int) {
+    private fun verifyChallengeAndPair(host: String, code: String, nonce: String, choice: Int, id: Int) {
+        status.text = "Đang xác minh mã phiên..."
+        thread {
+            try {
+                val verify = open("https://$host:8765/challenge/verify?nonce=$nonce&choice=$choice")
+                if (verify.responseCode != 200) throw SecurityException("Mã đã chọn không trùng mã được đánh dấu trên thiết bị gửi.")
+                pair(host, code, nonce, id)
+            } catch (error: Exception) {
+                show(id, "Không xác minh được: ${error.localizedMessage ?: "hãy thử lại"}")
+            }
+        }
+    }
+
+    private fun pair(host: String, code: String, nonce: String, id: Int) {
         status.text = "Đang ghép đôi..."
         thread {
             try {
-                val pair = open("https://$host:8765/pair?code=$code")
+                val pair = open("https://$host:8765/pair?code=$code&nonce=$nonce")
                 if (pair.responseCode != 200) {
                     show(id, "PIN sai, hết hạn hoặc đang tạm khóa.")
                     return@thread

@@ -1,10 +1,10 @@
-# WiCam 1.6.3
+# WiCam 1.6.4
 
 **WiCam** biến điện thoại Android hoặc webcam/microphone của máy tính thành nguồn camera qua mạng nội bộ. Ứng dụng hỗ trợ **Wi-Fi**, **USB ADB**, xem trước trên Windows, truyền âm thanh và kết nối OBS.
 
-> Phiên bản trong source: `1.6.3` · `versionCode = 11` · `minSdk = 26` · `targetSdk = 35`.
+> Phiên bản trong source: `1.6.4` · `versionCode = 12` · `minSdk = 26` · `targetSdk = 35`.
 
-## Điểm mới và sửa lỗi trong source 1.6.3
+## Điểm mới trong source 1.6.4
 
 ### Windows Desktop
 
@@ -27,11 +27,29 @@
 
 - Video, âm thanh, ghép đôi, session polling và tín hiệu đảo chiều `/session`/`/switch` đi qua **HTTPS/TLS**.
 - TLS yêu cầu tối thiểu **TLS 1.2**. Android dùng cặp khóa/chứng chỉ trong Android Keystore; Windows tạo chứng chỉ EC tự ký và lưu trong `~/.wicam-tls/`.
-- Trước khi gửi PIN hoặc token, hai thiết bị hiển thị mã đối chiếu từ SHA-256 của chứng chỉ. Windows pin chính xác DER certificate vừa được người dùng xác nhận; Android receiver cũng xác minh fingerprint khi đảo chiều.
-- PIN ghép đôi là mã dùng một lần, có thời hạn và giới hạn số lần thử. Sau khi ghép đôi, token phiên được trao qua TLS và dùng cho endpoint video/audio/control.
+- Mỗi lần ghép đôi tạo nonce ngẫu nhiên 128-bit. Từ nonce và DER certificate của TLS, hai đầu độc lập tạo một bộ bốn mã phiên mới; màn hình thiết bị phát đánh dấu `◆`, thiết bị nhận chọn mã khác biệt tương ứng. Challenge hết hạn sau 60 giây và chỉ được xác minh một lần.
+- Challenge mới được dùng cho cả Wi-Fi, USB ADB, Android Receiver và các trang ghép đôi trong trình duyệt. Trang trình duyệt không còn gửi PIN trực tiếp; phải tạo nonce, chọn mã phiên, xác minh challenge rồi mới gửi PIN.
+- Windows pin chính xác DER certificate trước khi gửi dữ liệu ghép đôi. Android Receiver cũng pin certificate TLS khi nhận kết nối từ Windows. USB ADB yêu cầu thêm trạng thái ADB `device` đã được người dùng ủy quyền RSA; sau đó vẫn phải qua TLS pinning, challenge và PIN như Wi-Fi.
+- PIN ghép đôi là mã 6 chữ số dùng một lần, có thời hạn và giới hạn số lần thử. Sau khi ghép đôi, access token phiên được trao qua TLS và dùng cho endpoint video/audio/control.
+- Thử thách bốn mã là bước kiểm tra trực quan có người dùng tham gia, không thay thế TLS pinning hoặc PIN và không nên được xem là cơ chế mật mã độc lập.
 - UDP discovery chỉ phát thông tin khám phá tối thiểu (tên thiết bị, IP, cổng và cờ yêu cầu ghép đôi). Discovery không chứa PIN, session token hay nội dung media. PIN không được gửi qua UDP.
 - OBS relay trên Windows chỉ bind `127.0.0.1` vì Browser Source cục bộ không cần phơi endpoint relay ra LAN. Luồng giữa điện thoại và WiCam vẫn được mã hóa; relay loopback trên cùng máy là HTTP.
 - Android tắt `usesCleartextTraffic` cho các kết nối ứng dụng. Server vẫn có thể trả redirect cho client nhập nhầm `http://`; nội dung video/audio không được phục vụ qua HTTP.
+
+## WiCam Connect Core v1 · prototype giai đoạn 1
+
+Source này bổ sung lớp ghép nối QR theo hướng tương thích ngược:
+
+- Windows hiển thị mã QR ngắn hạn trong mục **Kết nối nhanh bằng QR** khi đã tìm thấy điện thoại qua Wi-Fi.
+- Android chọn **Quét QR từ WiCam PC**, quét mã và xác nhận tên máy tính trước khi cho phép ghép đôi.
+- Lời mời QR hết hạn sau 120 giây, dùng một lần, chỉ chứa endpoint LAN, fingerprint TLS, ID cài đặt desktop và ticket ngẫu nhiên 128-bit. Không chứa PIN, session token hoặc khóa riêng.
+- Windows vẫn lấy chứng chỉ từ kết nối TLS thật và so fingerprint với QR trước khi gửi dữ liệu. Thử thách bốn mã hiện có vẫn bắt buộc.
+- USB ADB và APK cũ tiếp tục dùng ghép đôi PIN hiện tại. QR trong giai đoạn 1 chỉ bật cho Wi-Fi LAN.
+- Danh tính desktop là UUID cài đặt, không phải khóa xác thực. Ticket chờ và phê duyệt được giữ trong RAM, mất khi service khởi động lại. Kết nối lại đáng tin cậy và danh sách thiết bị đã lưu sẽ được hoàn thiện ở giai đoạn sau.
+
+Hợp đồng dữ liệu: [`protocol/WICAM_CONNECT_CORE_V1.md`](protocol/WICAM_CONNECT_CORE_V1.md) và [`protocol/WICAM_CONNECT_INVITE_V1.schema.json`](protocol/WICAM_CONNECT_INVITE_V1.schema.json).
+
+Đây là phần triển khai thử nghiệm của Connect Core, không thay đổi phiên bản phát hành. Android Gradle build và kiểm thử trên thiết bị thật vẫn cần được chạy trước khi coi QR flow là đã xác minh hoàn chỉnh.
 
 ## Kiến trúc
 
@@ -70,6 +88,16 @@ WiCam không ghi trực tiếp vào OBS Virtual Camera bằng `pyvirtualcam`. OB
 
 Các preset hiện có: 480p24, 360p24, 540p24, 720p24, 720p30 và 1080p20. Adaptive Quality có thể tự giảm FPS/JPEG quality khi encode quá tải. Windows preview mặc định 854×480/15 FPS; việc này không giới hạn luồng gốc OBS.
 
+## Chế độ chỉ truyền âm thanh
+
+- Trên Android, đổi từ **Camera + microphone** sang **Chỉ truyền âm thanh** trước khi bắt đầu phát. Chế độ này yêu cầu quyền microphone, không khởi tạo CameraX và không cung cấp URL video/OBS. Microphone là bắt buộc trong chế độ này.
+- Trên Windows, chọn thiết bị output và bật **Truyền mic điện thoại tới thiết bị này** trước khi ghép đôi. WiCam nhận PCM qua TLS và phát vào thiết bị âm thanh đã chọn.
+- Chế độ Audio Only hiện dành cho Android gửi sang Windows. Trình duyệt/OBS không nhận luồng âm thanh-only; dùng WiCam Windows để nhận audio.
+
+## Kết nối khác mạng
+
+Kết nối trực tiếp giữa hai mạng khác nhau **chưa được bật trong 1.6.4**. Tính năng này cần signaling/rendezvous và STUN/TURN hoặc relay, cấu hình máy chủ công khai, xác thực danh tính và cơ chế chống lạm dụng/băng thông. Source hiện không có dịch vụ relay do WiCam quản lý, nên không tự mở cổng router, không dùng relay công cộng không rõ nguồn và không giả lập trạng thái đã kết nối. Khi có hạ tầng phù hợp mới có thể bổ sung mà vẫn giữ TLS pinning và challenge.
+
 ## Windows
 
 ### Cài đặt
@@ -105,7 +133,9 @@ USB ADB yêu cầu bật USB debugging và chấp nhận RSA authorization trên
 
 1. Ghép đôi điện thoại trong WiCam Windows.
 2. Nhấn **Sao chép URL OBS**.
-3. Trong OBS, chọn **Sources → + → Browser**, dán URL.
+3. Trong OBS, chọn **Sources → + → Browser**, dán URL. URL Browser Source có token phiên và chỉ dùng sau khi ghép đôi.
+
+Trang ghép đôi trong trình duyệt yêu cầu tạo challenge 4 mã và nhập PIN sau khi đối chiếu dấu `◆` trên thiết bị phát. Do certificate tự ký, trình duyệt có thể hiển thị cảnh báo TLS lần đầu; chỉ tiếp tục nếu bạn xác nhận đúng thiết bị và mạng tin cậy. Không chia sẻ URL có `token=`.
 4. Chọn kích thước canvas phù hợp và nhấn **Start Virtual Camera**.
 5. Trong Discord/Zoom/Meet, chọn **OBS Virtual Camera**.
 
@@ -114,8 +144,8 @@ Xem thêm [`OBS-SETUP.md`](OBS-SETUP.md).
 ## Bảo mật và lưu ý
 
 - Chỉ dùng trên mạng/thiết bị bạn kiểm soát. Không gửi PIN hoặc token cho người khác.
-- Mã bảo mật cần được đối chiếu trực tiếp; không chấp nhận chứng chỉ lạ chỉ vì máy báo kết nối thành công.
-- Session token xuất hiện trong URL nội bộ và được bảo vệ bằng TLS. Không đăng URL có token lên nơi công khai hoặc chia sẻ screenshot chứa URL đó.
+- Trong mỗi lần ghép đôi, đối chiếu bốn mã mới trên cả hai thiết bị và chọn mã được đánh dấu `◆`. Nếu bốn lựa chọn khác nhau giữa hai bên, hãy hủy; không xác nhận chỉ vì PIN có vẻ hợp lệ.
+- Session token xuất hiện trong URL nội bộ và được bảo vệ bằng TLS. Không đăng URL có token lên nơi công khai hoặc chia sẻ screenshot chứa URL đó. URL token cũ không còn là phương thức ghép đôi; hãy tạo một phiên mới bằng challenge + PIN.
 - Discovery UDP là broadcast nội mạng, không truyền dữ liệu media hay thông tin ghép đôi bí mật.
 - Nếu chứng chỉ trên một thiết bị thay đổi ngoài ý muốn, hủy kết nối và ghép đôi lại sau khi xác minh thiết bị.
 
@@ -139,7 +169,7 @@ python -m compileall -q .
 python -m pytest -q tests
 ```
 
-Bộ test Python bao gồm TLS pinning/ghép đôi/video/audio, MJPEG parser, USB ADB, kiểm tra source regression, trình cập nhật và release workflow. Source hiện đã chạy qua 91 test Windows/Python trong môi trường chỉnh sửa.
+Bộ test Python bao gồm TLS pinning/ghép đôi/video/audio, MJPEG parser, USB ADB, kiểm tra source regression, trình cập nhật và release workflow. Source 1.6.4 được kiểm tra bằng bộ regression Windows/Python, gồm TLS pinning, challenge phiên, video/audio, parser MJPEG, USB ADB, updater, UI source regressions và release workflow; kết quả cụ thể được ghi trong ghi chú 1.6.4 đi kèm.
 
 **Giới hạn xác nhận:** môi trường chỉnh sửa source không có Android SDK/Gradle, không có thiết bị Android, Windows desktop session hoặc OBS. Vì vậy có thể xác nhận cú pháp Python, test Python, YAML/XML và cấu trúc source; chưa thể tuyên bố APK đã build thành công hoặc xác nhận camera nền/USB/Wi-Fi/mic/OBS chạy hoàn hảo trên phần cứng. Cần GitHub Actions và thử nghiệm thiết bị thật trước khi gọi đây là bản phát hành ổn định.
 
@@ -147,3 +177,7 @@ Bộ test Python bao gồm TLS pinning/ghép đôi/video/audio, MJPEG parser, US
 
 - GitHub: https://github.com/Hero-Entertainment114/WiCam
 - Releases: https://github.com/Hero-Entertainment114/WiCam/releases
+
+### Build hotfix (Updater.kt)
+
+The release updater uses `AtomicBoolean` for its download-cancel flag. Do not annotate a local variable with `@Volatile`; Kotlin only permits that annotation on supported backing fields. The UI cancel callback sets the flag and the download worker polls it.

@@ -20,6 +20,7 @@
 
     <application
         android:allowBackup="false"
+        android:hardwareAccelerated="true"
         android:label="WiCam"
         android:icon="@drawable/ic_launcher"
         android:supportsRtl="true"

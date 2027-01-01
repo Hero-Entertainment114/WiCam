@@ -13,8 +13,8 @@ android {
         applicationId = "com.plamezz.wicam"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.6.3"
+        versionCode = 12
+        versionName = "1.6.4"
         val repo = System.getenv("GITHUB_REPOSITORY") ?: "Hero-Entertainment114/WiCam"
         buildConfigField("String", "UPDATE_REPO", "\"$repo\"")
     }
@@ -63,4 +63,5 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.6.2")
     implementation("androidx.camera:camera-view:1.6.2")
     implementation("androidx.lifecycle:lifecycle-service:2.9.4")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

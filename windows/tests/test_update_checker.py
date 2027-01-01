@@ -21,8 +21,8 @@ def test_stable_version_parser_rejects_prerelease_and_malformed_values() -> None
 
 def test_check_latest_detects_newer_release_and_preserves_release_notes() -> None:
     payload = {
-        "tag_name": "v1.6.4",
-        "html_url": "https://github.com/Hero-Entertainment114/WiCam/releases/tag/v1.6.4",
+        "tag_name": "v1.6.5",
+        "html_url": "https://github.com/Hero-Entertainment114/WiCam/releases/tag/v1.6.5",
         "body": "Bug fixes and improvements.",
     }
     response = io.BytesIO(json.dumps(payload).encode("utf-8"))
@@ -30,8 +30,8 @@ def test_check_latest_detects_newer_release_and_preserves_release_notes() -> Non
         info = check_latest()
 
     assert info.available is True
-    assert info.latest_version == "1.6.4"
-    assert info.release_url.endswith("/v1.6.4")
+    assert info.latest_version == "1.6.5"
+    assert info.release_url.endswith("/v1.6.5")
     assert info.notes == "Bug fixes and improvements."
 
 

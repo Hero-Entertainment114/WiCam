@@ -106,3 +106,32 @@ def test_pair_response_accepts_adb_loopback_forward_endpoint():
     assert parsed["video_url"] == payload["video_url"]
     assert parsed["audio_url"] == payload["audio_url"]
     assert parsed["browser_url"] == payload["browser_url"]
+
+
+def test_audio_only_pair_response_has_no_video_or_browser_endpoint() -> None:
+    payload = {
+        "paired": True,
+        "media_mode": "audio_only",
+        "video_url": "",
+        "audio_url": "https://192.168.1.12:8765/audio?token=abc",
+        "browser_url": "",
+    }
+    parsed = parse_pair_response(payload, "https://192.168.1.12:8765")
+    assert parsed == {
+        "video_url": "",
+        "audio_url": payload["audio_url"],
+        "browser_url": "",
+        "media_mode": "audio_only",
+    }
+
+
+def test_audio_only_pair_response_rejects_video_endpoint() -> None:
+    payload = {
+        "paired": True,
+        "media_mode": "audio_only",
+        "video_url": "https://192.168.1.12:8765/video?token=abc",
+        "audio_url": "https://192.168.1.12:8765/audio?token=abc",
+        "browser_url": "",
+    }
+    with pytest.raises(ValueError, match="không được trả về endpoint hình ảnh"):
+        parse_pair_response(payload, "https://192.168.1.12:8765")

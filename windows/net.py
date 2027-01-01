@@ -1,4 +1,4 @@
-"""TLS with certificate pinning. Devices use self-signed certificates; the user compares a short code."""
+"""TLS with exact certificate pinning for WiCam peers using self-signed certificates."""
 from __future__ import annotations
 
 import datetime
@@ -51,6 +51,15 @@ def pin(der: bytes) -> None:
     _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Handler())
 
 
+
+def load_certificate_der(folder: Path | None = None) -> bytes:
+    """Read this sender instance's certificate bytes for per-session challenges."""
+    folder = folder or Path.home() / ".wicam-tls"
+    cert_path = folder / "cert.pem"
+    if not cert_path.is_file():
+        raise RuntimeError("Không tìm thấy chứng chỉ TLS của WiCam.")
+    return ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="ascii"))
+
 def open(request: Any, timeout: float) -> Any:  # noqa: A001
     if _opener is None:
         raise RuntimeError("Chưa xác minh chứng chỉ của thiết bị.")
@@ -58,7 +67,7 @@ def open(request: Any, timeout: float) -> Any:  # noqa: A001
 
 
 def server_context(folder: Path | None = None) -> tuple[ssl.SSLContext, str]:
-    """Create (once) this computer's key and certificate. Returns context and verification code."""
+    """Create (once) this computer's key and certificate. Returns its TLS context and fingerprint."""
     try:
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization

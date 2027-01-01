@@ -37,6 +37,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import org.json.JSONObject
+import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -61,6 +62,7 @@ class StreamingService : LifecycleService() {
         const val ACTION_START = "com.plamezz.wicam.START"
         const val ACTION_STOP = "com.plamezz.wicam.STOP"
         const val EXTRA_FRONT_CAMERA = "front_camera"
+        const val EXTRA_AUDIO_ONLY = "audio_only"
         private const val TAG = "WiCamService"
         private const val SERVER_PORT = 8765
         private const val DISCOVERY_PORT = 8766
@@ -87,6 +89,22 @@ class StreamingService : LifecycleService() {
     private val audioHistory = ArrayDeque<AudioPacket>()
     private val audioHistoryLock = Any()
     private val secureRandom = SecureRandom()
+    private val connectSessions = ConnectSessionManager()
+    private val approvedInviteHosts = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var qrScanPaused = false
+    private data class PendingSessionChallenge(
+        val nonce: String,
+        val options: List<String>,
+        val answerIndex: Int,
+        val expiresAtMs: Long,
+        @Volatile var verified: Boolean = false
+    )
+    @Volatile private var pendingSessionChallenge: PendingSessionChallenge? = null
+    val securityChallengeDisplay: String
+        get() = pendingSessionChallenge?.takeIf { it.expiresAtMs >= System.currentTimeMillis() }
+            ?.let { challenge -> challenge.options.mapIndexed { index, value ->
+                (if (index == challenge.answerIndex) "◆ " else "   ") + value
+            }.joinToString("      ") } ?: ""
     @Volatile private var pairingCode = newPairingCode()
     @Volatile private var pairingCodeExpiresAt = System.currentTimeMillis() + PAIRING_CODE_TTL_MS
     @Volatile private var pairingCodeUsed = false
@@ -95,6 +113,7 @@ class StreamingService : LifecycleService() {
     @Volatile private var pairingSucceededAt = 0L
 
     @Volatile private var streaming = false
+    @Volatile private var audioOnlyMode = false
     @Volatile private var micEnabled = false
     @Volatile private var currentIp: String? = null
     @Volatile private var discoveryRunning = false
@@ -137,6 +156,10 @@ class StreamingService : LifecycleService() {
     private val cameraWatchdog = object : Runnable {
         override fun run() {
             if (!streaming) return
+            if (qrScanPaused || audioOnlyMode) {
+                mainHandler.postDelayed(this, CAMERA_WATCHDOG_INTERVAL_MS)
+                return
+            }
             val now = android.os.SystemClock.elapsedRealtime()
             val server = mjpegServer
             val hasViewer = server?.hasVideoClients == true
@@ -150,13 +173,14 @@ class StreamingService : LifecycleService() {
     }
 
     val videoUrl: String
-        get() = currentIp?.let { "https://$it:$SERVER_PORT/video?token=$accessToken" } ?: ""
+        get() = if (audioOnlyMode) "" else currentIp?.let { "https://$it:$SERVER_PORT/video?token=$accessToken" } ?: ""
     val obsBrowserUrl: String
-        get() = currentIp?.let { "https://$it:$SERVER_PORT/?token=$accessToken" } ?: ""
+        get() = if (audioOnlyMode) "" else currentIp?.let { "https://$it:$SERVER_PORT/?token=$accessToken" } ?: ""
     val audioUrl: String
         get() = currentIp?.let { "https://$it:$SERVER_PORT/audio?token=$accessToken" } ?: ""
     val isMicEnabled: Boolean get() = micEnabled
     val isStreaming: Boolean get() = streaming
+    val isAudioOnly: Boolean get() = audioOnlyMode
     val currentPairingCode: String get() = pairingCode
     val localAddress: String get() = currentIp.orEmpty()
     val pairingJustSucceeded: Boolean get() = System.currentTimeMillis() - pairingSucceededAt in 0..45_000L
@@ -177,6 +201,7 @@ class StreamingService : LifecycleService() {
         pairingAttempts = 0
         pairingLockedUntil = 0L
         pairingSucceededAt = 0L
+        pendingSessionChallenge = null
         return pairingCode
     }
 
@@ -228,22 +253,102 @@ class StreamingService : LifecycleService() {
         return "https://$host:$port"
     }
 
-    /** Validate and consume the one-time PIN atomically, then return URLs reachable on this transport. */
+    /** Create a one-use visual challenge bound to this TLS certificate and random client nonce. */
     @Synchronized
-    private fun exchangePairingCode(candidate: String, requestHost: String?): String? {
-        if (!candidate.matches(Regex("[0-9]{6}"))) return null
+    private fun createSessionChallenge(nonce: String, requestHost: String?): String? {
+        if (pairingBaseUrlFromHost(requestHost) == null) return null
+        if (!nonce.matches(Regex("[0-9a-f]{32}"))) return null
+        val challenge = try { Tls.sessionChallenge(Tls.ownCertificateDer, nonce) }
+            catch (error: Exception) { Log.w(TAG, "Không tạo được mã phiên", error); return null }
+        pendingSessionChallenge = PendingSessionChallenge(
+            nonce, challenge.options, challenge.answerIndex, System.currentTimeMillis() + 60_000L
+        )
+        return JSONObject()
+            .put("options", JSONArray(challenge.options))
+            .put("expires_in", 60)
+            .toString()
+    }
+
+    @Synchronized
+    private fun verifySessionChallenge(nonce: String, choice: Int): Boolean {
+        val challenge = pendingSessionChallenge ?: return false
+        if (challenge.nonce != nonce || challenge.expiresAtMs < System.currentTimeMillis() || challenge.verified) {
+            pendingSessionChallenge = null
+            return false
+        }
+        if (choice !in 0..3 || choice != challenge.answerIndex) {
+            pendingSessionChallenge = null
+            return false
+        }
+        challenge.verified = true
+        return true
+    }
+
+    /** Validate and consume both the session challenge and one-time PIN atomically. */
+    @Synchronized
+    private fun exchangePairingCode(candidate: String, requestHost: String?, nonce: String): String? {
+        if (!candidate.matches(Regex("[0-9]{6}")) || !nonce.matches(Regex("[0-9a-f]{32}"))) return null
         val endpointBase = pairingBaseUrlFromHost(requestHost) ?: return null
+        val challenge = pendingSessionChallenge ?: return null
+        if (challenge.nonce != nonce || !challenge.verified || challenge.expiresAtMs < System.currentTimeMillis()) return null
         if (!consumePairingCode(candidate)) return null
+        pendingSessionChallenge = null
         return JSONObject()
             .put("app", "WiCam")
             .put("paired", true)
             .put("device", Build.MODEL)
-            .put("video_url", "$endpointBase/video?token=$accessToken")
+            .put("video_url", if (audioOnlyMode) "" else "$endpointBase/video?token=$accessToken")
             .put("audio_url", "$endpointBase/audio?token=$accessToken")
-            .put("browser_url", "$endpointBase/?token=$accessToken")
+            .put("browser_url", if (audioOnlyMode) "" else "$endpointBase/?token=$accessToken")
+            .put("media_mode", if (audioOnlyMode) "audio_only" else "video_audio")
             .put("audio_sample_rate", activeAudioRate)
             .toString()
     }
+
+    @Synchronized
+    private fun isQrInviteApproved(ticket: String, requestHost: String?): Boolean {
+        val endpointBase = pairingBaseUrlFromHost(requestHost) ?: return false
+        val normalizedHost = try { URI(endpointBase).host } catch (_: Exception) { null } ?: return false
+        val inviteApproved = connectSessions.isApproved(ticket)
+        if (!inviteApproved) approvedInviteHosts.remove(ticket)
+        return inviteApproved && connectSessionsInviteHost(ticket) == normalizedHost
+    }
+
+    private fun connectSessionsInviteHost(ticket: String): String? {
+        // Do not expose the pending invite map. A ticket is approved only after the app
+        // validated its device fingerprint and the endpoint address before storing it.
+        return approvedInviteHosts[ticket]
+    }
+
+    @Synchronized
+    private fun exchangeQrInvite(ticket: String, requestHost: String?, nonce: String): String? {
+        if (!nonce.matches(Regex("[0-9a-f]{32}"))) return null
+        val endpointBase = pairingBaseUrlFromHost(requestHost) ?: return null
+        val normalizedHost = try { URI(endpointBase).host } catch (_: Exception) { null } ?: return null
+        val challenge = pendingSessionChallenge ?: return null
+        if (challenge.nonce != nonce || !challenge.verified || challenge.expiresAtMs < System.currentTimeMillis()) return null
+        if (connectSessionsInviteHost(ticket) != normalizedHost) return null
+        val invite = connectSessions.consume(ticket) ?: run {
+            approvedInviteHosts.remove(ticket)
+            return null
+        }
+        approvedInviteHosts.remove(ticket)
+        if (invite.host != normalizedHost || invite.tlsFingerprint != Tls.ownFingerprint) return null
+        pendingSessionChallenge = null
+        pairingSucceededAt = System.currentTimeMillis()
+        return pairedSessionPayload(endpointBase)
+    }
+
+    private fun pairedSessionPayload(endpointBase: String): String = JSONObject()
+        .put("app", "WiCam")
+        .put("paired", true)
+        .put("device", Build.MODEL)
+        .put("video_url", if (audioOnlyMode) "" else "$endpointBase/video?token=$accessToken")
+        .put("audio_url", "$endpointBase/audio?token=$accessToken")
+        .put("browser_url", if (audioOnlyMode) "" else "$endpointBase/?token=$accessToken")
+        .put("media_mode", if (audioOnlyMode) "audio_only" else "video_audio")
+        .put("audio_sample_rate", activeAudioRate)
+        .toString()
 
     override fun onBind(intent: Intent): IBinder {
         super.onBind(intent)
@@ -258,16 +363,27 @@ class StreamingService : LifecycleService() {
         }
 
         useFrontCamera = intent?.getBooleanExtra(EXTRA_FRONT_CAMERA, false) ?: useFrontCamera
+        audioOnlyMode = intent?.getBooleanExtra(EXTRA_AUDIO_ONLY, false) ?: audioOnlyMode
         try {
+            if (audioOnlyMode && !hasAudioPermission()) {
+                throw SecurityException("Chế độ chỉ âm thanh cần quyền microphone.")
+            }
             createNotificationChannel()
             Swap.background = { announceSwap() }
-            updateForegroundType(hasAudioPermission())
+            val wantMic = audioOnlyMode || getSharedPreferences("wicam", MODE_PRIVATE).getBoolean("mic", true)
+            updateForegroundType(wantMic && hasAudioPermission(), includeCamera = !audioOnlyMode)
             acquireCpuWakeLock()
             acquireWifiLock()
             startStreamingInfrastructure()
-            startCamera()
-            val wantMic = getSharedPreferences("wicam", MODE_PRIVATE).getBoolean("mic", true)
-            if (wantMic && hasAudioPermission()) startMicrophone() else micEnabled = false
+            if (!audioOnlyMode) startCamera()
+            if (wantMic && hasAudioPermission()) {
+                val microphoneStarted = startMicrophone()
+                if (audioOnlyMode && !microphoneStarted) {
+                    throw IllegalStateException("Không khởi động được microphone ở chế độ chỉ âm thanh.")
+                }
+            } else {
+                micEnabled = false
+            }
         } catch (error: Exception) {
             Log.e(TAG, "Không thể khởi động dịch vụ WiCam", error)
             stopStreamingNow()
@@ -279,6 +395,7 @@ class StreamingService : LifecycleService() {
 
     fun setPreviewSurfaceProvider(provider: Preview.SurfaceProvider?) {
         previewSurfaceProvider = provider
+        if (qrScanPaused) return
         if (provider == null) {
             // Do not keep a Preview use-case bound to a dead Activity Surface. Rebind only
             // at this state transition, with ImageAnalysis alone, so background capture
@@ -311,16 +428,51 @@ class StreamingService : LifecycleService() {
         camera?.cameraControl?.setLinearZoom(linear.coerceIn(0f, 1f))
     }
 
+    /** Release CameraX briefly so the QR scanner can use the camera without fighting the stream. */
+    fun pauseCameraForQrScan(): Boolean {
+        if (audioOnlyMode || mjpegServer?.hasVideoClients == true || qrScanPaused) return false
+        qrScanPaused = true
+        try { cameraProvider?.unbindAll() } catch (error: Exception) {
+            qrScanPaused = false
+            Log.w(TAG, "Không tạm nhả camera cho QR", error)
+            return false
+        }
+        camera = null
+        previewUseCase = null
+        imageAnalysis = null
+        previewBound = false
+        return true
+    }
+
+    fun resumeCameraAfterQrScan() {
+        if (!qrScanPaused) return
+        qrScanPaused = false
+        mainHandler.post { if (streaming && !audioOnlyMode) bindCamera() }
+    }
+
+    fun parseConnectInvite(raw: String): ConnectInvite = ConnectCore.parseInvite(
+        raw, Tls.ownFingerprint, localIpv4List().toSet()
+    )
+
+    @Synchronized
+    fun approveConnectInvite(invite: ConnectInvite): Boolean {
+        if (invite.port != SERVER_PORT || invite.host !in localIpv4List()) return false
+        approvedInviteHosts.entries.removeIf { !connectSessions.isApproved(it.key) }
+        val accepted = connectSessions.approve(invite)
+        if (accepted) approvedInviteHosts[invite.ticket] = invite.host
+        return accepted
+    }
+
     fun switchCamera() {
         useFrontCamera = !useFrontCamera
-        if (streaming) bindCamera()
+        if (streaming && !qrScanPaused) bindCamera()
     }
 
     fun setTargetRotation(rotation: Int) {
         if (rotation !in Surface.ROTATION_0..Surface.ROTATION_270) return
         if (targetRotation == rotation) return
         targetRotation = rotation
-        if (streaming) bindCamera()
+        if (streaming && !qrScanPaused) bindCamera()
     }
 
     fun setVideoQuality(width: Int, height: Int, fps: Int, quality: Int) {
@@ -335,7 +487,7 @@ class StreamingService : LifecycleService() {
         encodeAverageMs = 0.0
         encodedFps = 0.0
         lastEncodedAt = 0L
-        if (streaming) bindCamera()
+        if (streaming && !qrScanPaused) bindCamera()
     }
 
     fun setAdaptiveQualityEnabled(enabled: Boolean) {
@@ -349,6 +501,10 @@ class StreamingService : LifecycleService() {
     fun isAdaptiveQualityEnabled(): Boolean = adaptiveQualityEnabled
 
     fun stopStreamingNow() {
+        pendingSessionChallenge = null
+        connectSessions.clear()
+        approvedInviteHosts.clear()
+        qrScanPaused = false
         stopMicrophone()
         stopInfrastructure()
         latestFrame.set(null)
@@ -403,6 +559,7 @@ class StreamingService : LifecycleService() {
     }
 
     fun setMicEnabled(enabled: Boolean): Boolean {
+        if (audioOnlyMode && !enabled) return false
         if (!streaming) {
             if (!enabled) {
                 stopMicrophone()
@@ -437,11 +594,16 @@ class StreamingService : LifecycleService() {
                 SERVER_PORT,
                 accessToken,
                 frameProvider = { latestFrame.get() },
+                videoActiveProvider = { !audioOnlyMode },
                 audioProvider = { afterSequence -> nextAudioPacket(afterSequence) },
                 audioSequenceProvider = { audioNumber.get() },
                 audioActiveProvider = { micEnabled },
                 audioRateProvider = { activeAudioRate },
-                pairingExchangeProvider = { code, requestHost -> exchangePairingCode(code, requestHost) }
+                challengeProvider = { nonce, requestHost -> createSessionChallenge(nonce, requestHost) },
+                challengeVerifyProvider = { nonce, choice -> verifySessionChallenge(nonce, choice) },
+                pairingExchangeProvider = { code, requestHost, nonce -> exchangePairingCode(code, requestHost, nonce) },
+                qrStatusProvider = { ticket, requestHost -> isQrInviteApproved(ticket, requestHost) },
+                qrPairingExchangeProvider = { ticket, requestHost, nonce -> exchangeQrInvite(ticket, requestHost, nonce) }
             )
             server.start()
             mjpegServer = server
@@ -462,7 +624,7 @@ class StreamingService : LifecycleService() {
         future.addListener({
             try {
                 cameraProvider = future.get()
-                if (streaming) bindCamera()
+                if (streaming && !qrScanPaused) bindCamera()
             } catch (error: Exception) {
                 Log.e(TAG, "Không khởi tạo được CameraX", error)
             }
@@ -470,7 +632,7 @@ class StreamingService : LifecycleService() {
     }
 
     private fun bindCamera() {
-        if (!streaming) return
+        if (!streaming || qrScanPaused) return
         val provider = cameraProvider ?: return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         lastCameraBindAtMs = android.os.SystemClock.elapsedRealtime()
@@ -773,11 +935,21 @@ class StreamingService : LifecycleService() {
         audioThread = null
     }
 
-    private fun updateForegroundType(includeMicrophone: Boolean) {
+    private fun updateForegroundType(includeMicrophone: Boolean, includeCamera: Boolean = !audioOnlyMode) {
         val notification = buildNotification(includeMicrophone)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            var types = 0
+            if (includeCamera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
             if (includeMicrophone && hasAudioPermission()) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            if (types == 0) {
+                // Audio-only mode must never silently claim CAMERA as a fallback type.
+                if (audioOnlyMode) {
+                    if (!hasAudioPermission()) throw SecurityException("Audio-only mode requires microphone permission")
+                    types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                }
+            }
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, types)
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -825,8 +997,12 @@ class StreamingService : LifecycleService() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("WiCam đang phát")
-            .setContentText(if (includeMicrophone) "Camera + microphone đang truyền qua Wi-Fi" else "Camera đang truyền qua Wi-Fi")
+            .setContentTitle(if (audioOnlyMode) "WiCam đang truyền âm thanh" else "WiCam đang phát")
+            .setContentText(when {
+                audioOnlyMode -> "Chỉ microphone đang truyền qua Wi-Fi / USB ADB"
+                includeMicrophone -> "Camera + microphone đang truyền qua Wi-Fi / USB ADB"
+                else -> "Camera đang truyền qua Wi-Fi / USB ADB"
+            })
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -862,6 +1038,9 @@ class StreamingService : LifecycleService() {
                                 .put("port", SERVER_PORT)
                                 .put("base_url", "https://$ip:$SERVER_PORT")
                                 .put("pairing_required", true)
+                                .put("device_id", Tls.ownFingerprint)
+                                .put("tls_fingerprint", Tls.ownFingerprint)
+                                .put("connect_protocol", 1)
                                 .toString()
                                 .toByteArray(Charsets.UTF_8)
                             socket.send(DatagramPacket(payload, payload.size, packet.address, packet.port))
@@ -919,23 +1098,66 @@ data class AudioPacket(val sequence: Long, val pcm: ByteArray)
 private const val CAMERA_STALL_TIMEOUT_MS = 3_500L
 private const val CAMERA_WATCHDOG_INTERVAL_MS = 1_500L
 
-private const val PAIR_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WiCam</title><body style="background:#0b0f14;color:#f2f5f8;font:18px sans-serif;text-align:center;padding:40px">
-<h1>WiCam</h1><p>Nhập PIN trên máy đang phát</p>
-<input id="p" inputmode="numeric" maxlength="6" style="font-size:32px;width:7em;text-align:center">
-<p><button onclick="go()" style="font-size:20px;padding:10px 24px">Xem hình</button></p><p id="m"></p>
-<script>async function go(){var r=await fetch('/pair?code='+encodeURIComponent(p.value));
-if(r.ok){location=(await r.json()).browser_url}else{m.textContent='PIN sai, hết hạn hoặc đang tạm khóa.'}}</script>"""
+private const val PAIR_PAGE = """<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WiCam · Xác minh phiên</title><body style="margin:0;background:#0b0f14;color:#f2f5f8;font:16px system-ui;padding:28px;max-width:560px;margin:auto">
+<h1 style="color:#6ee7c0">WiCam</h1><p>Ghép đôi an toàn · TLS · PIN dùng một lần</p>
+<label for="p">PIN 6 chữ số đang hiển thị trên thiết bị phát</label><br><input id="p" inputmode="numeric" autocomplete="one-time-code" maxlength="8" style="box-sizing:border-box;width:100%;font-size:26px;padding:12px;margin:8px 0;background:#151c26;color:white;border:1px solid #344256;border-radius:10px">
+<p>Nhấn tạo mã phiên, sau đó so sánh bốn lựa chọn với màn hình WiCam đang phát. Chọn mã được đánh dấu ◆ ở thiết bị phát. Nếu danh sách khác nhau, hãy hủy.</p>
+<button id="begin" style="width:100%;padding:13px;border:0;border-radius:10px;background:#6ee7c0;color:#07120f;font-weight:700">Tạo 4 mã xác minh</button>
+<div id="choices" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0"></div>
+<button id="pair" disabled style="width:100%;padding:13px;border:0;border-radius:10px;background:#263446;color:#fff;font-weight:700">Xác minh và ghép đôi</button><p id="m" role="status" aria-live="polite"></p>
+<script>
+let nonce='', choice=-1;
+const message=document.getElementById('m'), choices=document.getElementById('choices'), pairButton=document.getElementById('pair');
+function setMessage(value){message.textContent=value;}
+document.getElementById('begin').addEventListener('click', async function(){
+  try{
+    if(!window.crypto || !crypto.getRandomValues) throw new Error('Trình duyệt không hỗ trợ tạo nonce an toàn.');
+    const health=await fetch('/health',{cache:'no-store'});
+    if(!health.ok) throw new Error('Máy phát chưa sẵn sàng.');
+    const healthData=await health.json();
+    if(healthData.media_mode==='audio_only') throw new Error('Thiết bị đang ở Audio Only. Dùng WiCam Windows để nhận âm thanh; PIN chưa bị sử dụng.');
+    const bytes=crypto.getRandomValues(new Uint8Array(16));
+    nonce=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join(''); choice=-1; pairButton.disabled=true; choices.replaceChildren();
+    const response=await fetch('/challenge?nonce='+nonce,{cache:'no-store'});
+    if(!response.ok) throw new Error('Không tạo được mã phiên. Hãy thử lại.');
+    const data=await response.json();
+    if(!Array.isArray(data.options)||data.options.length!==4) throw new Error('Thiếu bốn mã xác minh.');
+    data.options.forEach((value,index)=>{const button=document.createElement('button'); button.type='button'; button.textContent=value; button.style.cssText='padding:14px 8px;background:#151c26;color:#fff;border:1px solid #344256;border-radius:9px;font:700 18px monospace'; button.addEventListener('click',()=>{choice=index; Array.from(choices.children).forEach((item,i)=>item.style.borderColor=i===index?'#6ee7c0':'#344256'); pairButton.disabled=false;}); choices.appendChild(button);});
+    setMessage('Mã phiên có hiệu lực trong 60 giây. Chọn mã trùng với dấu ◆ trên thiết bị phát.');
+  }catch(error){setMessage(error.message);}
+});
+pairButton.addEventListener('click',async function(){
+  try{
+    const code=document.getElementById('p').value.replace(/[^0-9]/g,'');
+    if(!nonce||choice<0) throw new Error('Hãy tạo mã phiên và chọn một mã trước.');
+    if(!/^[0-9]{6}$/.test(code)) throw new Error('PIN phải gồm đúng 6 chữ số.');
+    pairButton.disabled=true;
+    let response=await fetch('/challenge/verify?nonce='+nonce+'&choice='+choice,{cache:'no-store'});
+    if(!response.ok) throw new Error('Mã được chọn không trùng dấu ◆. Kết nối đã bị từ chối.');
+    response=await fetch('/pair?code='+code+'&nonce='+nonce,{cache:'no-store'});
+    if(!response.ok) throw new Error('PIN sai, hết hạn hoặc đã được sử dụng.');
+    const data=await response.json();
+    if(data.media_mode==='audio_only'||!data.browser_url) throw new Error('Thiết bị đang ở chế độ chỉ âm thanh. Hãy dùng WiCam PC để nhận microphone.');
+    location.href=data.browser_url;
+  }catch(error){pairButton.disabled=false; setMessage(error.message);}
+});
+</script></body></html>"""
 
 private class MjpegServer(
     private val port: Int,
     private val token: String,
     private val frameProvider: () -> FramePacket?,
+    private val videoActiveProvider: () -> Boolean,
     private val audioProvider: (Long) -> AudioPacket?,
     private val audioSequenceProvider: () -> Long,
     private val audioActiveProvider: () -> Boolean,
     private val audioRateProvider: () -> Int,
-    private val pairingExchangeProvider: (String, String?) -> String?
+    private val challengeProvider: (String, String?) -> String?,
+    private val challengeVerifyProvider: (String, Int) -> Boolean,
+    private val pairingExchangeProvider: (String, String?, String) -> String?,
+    private val qrStatusProvider: (String, String?) -> Boolean,
+    private val qrPairingExchangeProvider: (String, String?, String) -> String?
 ) {
     @Volatile private var running = false
     @Volatile private var serverSocket: java.net.ServerSocket? = null
@@ -1057,6 +1279,7 @@ private class MjpegServer(
                         .put("app", "WiCam")
                         .put("ready", running)
                         .put("streaming", true)
+                        .put("media_mode", if (videoActiveProvider()) "video_audio" else "audio_only")
                         .toString()
                         .toByteArray(Charsets.UTF_8)
                     val out = socket.getOutputStream()
@@ -1067,13 +1290,67 @@ private class MjpegServer(
                     return
                 }
 
+                if (method == "GET" && path == "/qr/status") {
+                    val ticket = query.split('&').firstOrNull { it.startsWith("ticket=") }?.substringAfter('=') ?: ""
+                    val approved = qrStatusProvider(ticket, requestHost)
+                    val body = JSONObject().put("approved", approved).toString().toByteArray(Charsets.UTF_8)
+                    val out = socket.getOutputStream()
+                    out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n" +
+                        "Content-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                    out.write(body); out.flush(); return
+                }
+
+                if (method == "GET" && path == "/pair/qr") {
+                    val ticket = query.split('&').firstOrNull { it.startsWith("ticket=") }?.substringAfter('=') ?: ""
+                    val nonce = query.split('&').firstOrNull { it.startsWith("nonce=") }?.substringAfter('=') ?: ""
+                    val payload = qrPairingExchangeProvider(ticket, requestHost, nonce)
+                    val out = socket.getOutputStream()
+                    if (payload != null) {
+                        val body = payload.toByteArray(Charsets.UTF_8)
+                        out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n" +
+                            "Content-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                        out.write(body)
+                    } else {
+                        out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    }
+                    out.flush(); return
+                }
+
+                if (path == "/challenge") {
+                    val nonce = query.split('&').firstOrNull { it.startsWith("nonce=") }?.substringAfter('=') ?: ""
+                    val payload = if (method == "GET") challengeProvider(nonce, requestHost) else null
+                    val out = socket.getOutputStream()
+                    if (payload != null) {
+                        val body = payload.toByteArray(Charsets.UTF_8)
+                        out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                        out.write(body)
+                    } else {
+                        out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    }
+                    out.flush()
+                    return
+                }
+
+                if (path == "/challenge/verify") {
+                    val nonce = query.split('&').firstOrNull { it.startsWith("nonce=") }?.substringAfter('=') ?: ""
+                    val choiceText = query.split('&').firstOrNull { it.startsWith("choice=") }?.substringAfter('=') ?: "-1"
+                    val choice = choiceText.toIntOrNull() ?: -1
+                    val accepted = method == "GET" && challengeVerifyProvider(nonce, choice)
+                    val out = socket.getOutputStream()
+                    val reply = (if (accepted) "HTTP/1.1 200 OK" else "HTTP/1.1 403 Forbidden") +
+                        "\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    out.write(reply.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+
                 if (path == "/pair") {
                     val code = query.split('&').firstOrNull { it.startsWith("code=") }?.substringAfter('=') ?: ""
+                    val nonce = query.split('&').firstOrNull { it.startsWith("nonce=") }?.substringAfter('=') ?: ""
                     val out = socket.getOutputStream()
-                    // One atomic operation resolves the LAN address, validates/consumes the
-                    // one-time PIN, and creates the session response. This prevents the old
-                    // two-callback race where URL creation and PIN consumption could diverge.
-                    val payload = if (method == "GET" && code.length == 6) pairingExchangeProvider(code, requestHost) else null
+                    // One atomic operation validates the verified visual challenge, consumes
+                    // the one-time PIN, and issues the authenticated session URLs.
+                    val payload = if (method == "GET" && code.length == 6) pairingExchangeProvider(code, requestHost, nonce) else null
                     if (payload != null) {
                         val body = payload.toByteArray(Charsets.UTF_8)
                         out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
@@ -1088,7 +1365,10 @@ private class MjpegServer(
                 if (path == "/" && suppliedToken.isEmpty()) {
                     val page = PAIR_PAGE.toByteArray(Charsets.UTF_8)
                     val out = socket.getOutputStream()
-                    out.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.size}\r\n" +
+                        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n" +
+                        "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n" +
+                        "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
                     out.write(page); out.flush()
                     return
                 }
@@ -1120,7 +1400,10 @@ private class MjpegServer(
                 if (path == "/" || path == "/index.html") {
                     val html = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WiCam OBS Source</title><style>html,body{width:100%;height:100%;margin:0;padding:0;background:#000;overflow:hidden}img{display:block;width:100%;height:100%;object-fit:contain}</style></head><body><img id="cam" alt="WiCam camera" src="/video?token=$token"><script>var cam=document.getElementById('cam');cam.onerror=function(){setTimeout(function(){cam.src='/video?token=$token&r='+Date.now();},1000);};</script></body></html>""".toByteArray(Charsets.UTF_8)
                     val out = socket.getOutputStream()
-                    out.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.size}\r\n" +
+                        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n" +
+                        "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'\r\n" +
+                        "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
                     out.write(html); out.flush(); return
                 }
 
@@ -1165,6 +1448,10 @@ private class MjpegServer(
 
                 if (path != "/video") {
                     socket.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    return
+                }
+                if (!videoActiveProvider()) {
+                    socket.getOutputStream().write("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     return
                 }
 

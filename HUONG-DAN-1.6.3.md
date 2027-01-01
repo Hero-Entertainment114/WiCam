@@ -32,3 +32,9 @@
 ## Giới hạn xác nhận của bản source này
 
 Đã chạy Python compile, 91 test Python/Windows, kiểm tra YAML workflow, XML AndroidManifest và mở/render giao diện Tk trong Xvfb. Môi trường sửa source không có Android SDK/Gradle, thiết bị Android, Windows desktop thật hoặc OBS, vì vậy chưa xác nhận được APK build/lint hay hành vi camera nền trên phần cứng. Cần chạy GitHub Actions và thử trực tiếp Android + Windows + OBS trước khi coi đây là bản phát hành ổn định.
+
+## Build hotfix: Updater.kt / Kotlin @Volatile
+
+- Sửa lỗi biên dịch Release tại `Updater.kt`: Kotlin không cho phép đặt `@Volatile` trên biến cục bộ trong hàm `install()`.
+- Thay biến cờ hủy tải bằng `AtomicBoolean`; callback nút Hủy gọi `set(true)`, luồng tải kiểm tra `get()`. Cách này hợp lệ với Kotlin/JVM và bảo đảm cập nhật cờ an toàn giữa UI thread và worker thread.
+- Không thay đổi versionName/versionCode.

@@ -1,7 +1,7 @@
-"""WiCam sender for Windows, macOS and Linux: share this computer's webcam.
+"""WiCam sender for Windows, macOS and Linux.
 
-Speaks the same protocol as the Android app, so WiCam receivers and browsers can connect.
-Video and microphone, encrypted with TLS.
+Speaks the authenticated WiCam protocol. Video and microphone use TLS, nonce-bound
+visual challenges, and one-time pairing PINs.
 """
 from __future__ import annotations
 
@@ -20,18 +20,53 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
 import net
+from security_challenge import build_session_challenge
 
 PORT = 8765
 DISCOVERY_PORT = 8766
 PIN_TTL = 600
 
-PAIR_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WiCam</title><body style="background:#0b0f14;color:#f2f5f8;font:18px sans-serif;text-align:center;padding:40px">
-<h1>WiCam</h1><p>Nhập PIN trên máy đang phát</p>
-<input id="p" inputmode="numeric" maxlength="6" style="font-size:32px;width:7em;text-align:center">
-<p><button onclick="go()" style="font-size:20px;padding:10px 24px">Xem hình</button></p><p id="m"></p>
-<script>async function go(){var r=await fetch('/pair?code='+encodeURIComponent(p.value));
-if(r.ok){location=(await r.json()).browser_url}else{m.textContent='PIN sai, hết hạn hoặc đang tạm khóa.'}}</script>"""
+PAIR_PAGE = """<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WiCam · Xác minh phiên</title><body style="margin:0;background:#0b0f14;color:#f2f5f8;font:16px system-ui;padding:28px;max-width:560px;margin:auto">
+<h1 style="color:#6ee7c0">WiCam</h1><p>Ghép đôi an toàn · TLS · PIN dùng một lần</p>
+<label for="p">PIN 6 chữ số đang hiển thị trên máy phát</label><br><input id="p" inputmode="numeric" autocomplete="one-time-code" maxlength="8" style="box-sizing:border-box;width:100%;font-size:26px;padding:12px;margin:8px 0;background:#151c26;color:white;border:1px solid #344256;border-radius:10px">
+<p>Tạo mã phiên, rồi so sánh bốn lựa chọn với tab Gửi trên máy phát. Chọn mã được đánh dấu ◆ ở máy phát. Nếu danh sách không trùng nhau, hãy hủy.</p>
+<button id="begin" style="width:100%;padding:13px;border:0;border-radius:10px;background:#6ee7c0;color:#07120f;font-weight:700">Tạo 4 mã xác minh</button>
+<div id="choices" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0"></div>
+<button id="pair" disabled style="width:100%;padding:13px;border:0;border-radius:10px;background:#263446;color:#fff;font-weight:700">Xác minh và ghép đôi</button><p id="m" role="status" aria-live="polite"></p>
+<script>
+let nonce='', choice=-1;
+const message=document.getElementById('m'), choices=document.getElementById('choices'), pairButton=document.getElementById('pair');
+function setMessage(value){message.textContent=value;}
+document.getElementById('begin').addEventListener('click', async function(){
+  try{
+    if(!window.crypto || !crypto.getRandomValues) throw new Error('Trình duyệt không hỗ trợ tạo nonce an toàn.');
+    const bytes=crypto.getRandomValues(new Uint8Array(16));
+    nonce=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join(''); choice=-1; pairButton.disabled=true; choices.replaceChildren();
+    const response=await fetch('/challenge?nonce='+nonce,{cache:'no-store'});
+    if(!response.ok) throw new Error('Không tạo được mã phiên. Hãy thử lại.');
+    const data=await response.json();
+    if(!Array.isArray(data.options)||data.options.length!==4) throw new Error('Thiếu bốn mã xác minh.');
+    data.options.forEach((value,index)=>{const button=document.createElement('button'); button.type='button'; button.textContent=value; button.style.cssText='padding:14px 8px;background:#151c26;color:#fff;border:1px solid #344256;border-radius:9px;font:700 18px monospace'; button.addEventListener('click',()=>{choice=index; Array.from(choices.children).forEach((item,i)=>item.style.borderColor=i===index?'#6ee7c0':'#344256'); pairButton.disabled=false;}); choices.appendChild(button);});
+    setMessage('Mã phiên có hiệu lực trong 60 giây. Chọn mã trùng với dấu ◆ trên máy phát.');
+  }catch(error){setMessage(error.message);}
+});
+pairButton.addEventListener('click',async function(){
+  try{
+    const code=document.getElementById('p').value.replace(/[^0-9]/g,'');
+    if(!nonce||choice<0) throw new Error('Hãy tạo mã phiên và chọn một mã trước.');
+    if(!/^[0-9]{6}$/.test(code)) throw new Error('PIN phải gồm đúng 6 chữ số.');
+    pairButton.disabled=true;
+    let response=await fetch('/challenge/verify?nonce='+nonce+'&choice='+choice,{cache:'no-store'});
+    if(!response.ok) throw new Error('Mã được chọn không trùng dấu ◆. Kết nối đã bị từ chối.');
+    response=await fetch('/pair?code='+code+'&nonce='+nonce,{cache:'no-store'});
+    if(!response.ok) throw new Error('PIN sai, hết hạn hoặc đã được sử dụng.');
+    const data=await response.json();
+    if(!data.browser_url) throw new Error('Thiết bị không trả về luồng hình ảnh.');
+    location.href=data.browser_url;
+  }catch(error){pairButton.disabled=false; setMessage(error.message);}
+});
+</script></body></html>"""
 
 
 class SenderState:
@@ -48,6 +83,8 @@ class SenderState:
         self.audio_sequence = 0
         self.audio_rate = 48000
         self.audio_active = False
+        self.certificate_der: bytes = b""
+        self.active_challenge: dict | None = None
         # role swap: the viewer polls /session, then offers itself as the new sender via /switch
         self.last_poll = 0.0
         self.swap_requested = False
@@ -58,9 +95,50 @@ class SenderState:
         self.pin = f"{secrets.randbelow(1_000_000):06d}"
         self.pin_expires = time.monotonic() + PIN_TTL
 
-    def consume(self, code: str) -> bool:
+    def create_challenge(self, nonce: str) -> dict | None:
+        with self.lock:
+            try:
+                challenge = build_session_challenge(self.certificate_der, nonce)
+            except (ValueError, RuntimeError):
+                return None
+            self.active_challenge = {
+                "nonce": nonce,
+                "options": list(challenge.options),
+                "answer_index": challenge.answer_index,
+                "expires": time.monotonic() + 60.0,
+                "verified": False,
+            }
+            return {"options": list(challenge.options), "expires_in": 60}
+
+    def challenge_display(self) -> str:
+        with self.lock:
+            challenge = self.active_challenge
+            if not challenge or challenge["expires"] < time.monotonic():
+                return ""
+            return "    ".join(
+                ("◆ " if index == challenge["answer_index"] else "  ") + value
+                for index, value in enumerate(challenge["options"])
+            )
+
+    def verify_challenge(self, nonce: str, choice: int) -> bool:
+        with self.lock:
+            challenge = self.active_challenge
+            if not challenge or challenge["expires"] < time.monotonic() or challenge["nonce"] != nonce:
+                self.active_challenge = None
+                return False
+            if challenge["verified"] or not 0 <= choice < 4 or choice != challenge["answer_index"]:
+                self.active_challenge = None
+                return False
+            challenge["verified"] = True
+            return True
+
+    def consume(self, code: str, nonce: str = "") -> bool:
         with self.lock:
             now = time.monotonic()
+            challenge = self.active_challenge
+            if (not challenge or not challenge["verified"] or challenge["nonce"] != nonce
+                    or challenge["expires"] < now):
+                return False
             if now > self.pin_expires:
                 self.new_pin()
                 return False
@@ -72,6 +150,7 @@ class SenderState:
                     self.attempts, self.locked_until = 0, now + 30
                 return False
             self.attempts = 0
+            self.active_challenge = None
             self.new_pin()  # one-time PIN
             return True
 
@@ -122,6 +201,9 @@ def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0", con
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
 
@@ -134,8 +216,21 @@ def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0", con
                 self.reply(403)
             elif url.path == "/health":
                 self.reply(200, "application/json", json.dumps({"app": "WiCam", "ready": True}).encode())
+            elif url.path == "/challenge":
+                challenge = state.create_challenge(query.get("nonce", [""])[0])
+                if challenge is None:
+                    self.reply(400)
+                else:
+                    self.reply(200, "application/json", json.dumps(challenge).encode())
+            elif url.path == "/challenge/verify":
+                try:
+                    choice = int(query.get("choice", ["-1"])[0])
+                except ValueError:
+                    choice = -1
+                accepted = state.verify_challenge(query.get("nonce", [""])[0], choice)
+                self.reply(200 if accepted else 403)
             elif url.path == "/pair":
-                if not state.consume(query.get("code", [""])[0]):
+                if not state.consume(query.get("code", [""])[0], query.get("nonce", [""])[0]):
                     self.reply(403)
                     return
                 base = f"{scheme}://{header}"
@@ -144,6 +239,7 @@ def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0", con
                     "video_url": f"{base}/video?token={state.token}",
                     "audio_url": f"{base}/audio?token={state.token}",
                     "browser_url": f"{base}/?token={state.token}",
+                    "media_mode": "video_audio",
                 }).encode())
             elif url.path == "/" and not token:
                 self.reply(200, "text/html; charset=utf-8", PAIR_PAGE.encode())
@@ -202,6 +298,8 @@ def make_server(state: SenderState, port: int = PORT, host: str = "0.0.0.0", con
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             seen = -1
             try:
@@ -306,7 +404,7 @@ class Sender:
         self.error = ""
         self.preview = None
         self.mic_stream = None
-        context, self.code = net.server_context()
+        context, _certificate_fingerprint = net.server_context()
         self.device = cv2.VideoCapture(camera, cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(camera)
         if not self.device.isOpened():
             self.device.release()
@@ -314,6 +412,7 @@ class Sender:
         self.device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
         self.device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         self.state = SenderState()
+        self.state.certificate_der = net.load_certificate_der()
         try:
             self.server = make_server(self.state, context=context)
         except OSError as error:
@@ -379,13 +478,20 @@ def main() -> None:
         sender = Sender(camera)
     except RuntimeError as error:
         raise SystemExit(str(error))
-    print(f"Mã bảo mật: {sender.code}   {sender.error}\nNhấn Ctrl+C để dừng.")
+    print(f"WiCam đang phát. {sender.error}\nNhấn Ctrl+C để dừng.")
     pin = ""
+    shown_challenge = ""
     try:
         while sender.thread.is_alive():
             if sender.state.pin != pin:
                 pin = sender.state.pin
-                print(f"Địa chỉ: https://{local_ip()}:{PORT}   PIN: {pin}", flush=True)
+                print(f"Địa chỉ: https://{local_ip()}:{PORT}   PIN dùng một lần: {pin}", flush=True)
+            challenge_display = sender.state.challenge_display()
+            if challenge_display and challenge_display != shown_challenge:
+                shown_challenge = challenge_display
+                print(f"Mã phiên mới (◆ là mã khác biệt): {challenge_display}", flush=True)
+            if not challenge_display:
+                shown_challenge = ""
             time.sleep(1)
     except KeyboardInterrupt:
         pass

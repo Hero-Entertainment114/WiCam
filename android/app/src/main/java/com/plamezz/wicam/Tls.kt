@@ -37,13 +37,40 @@ object Tls {
         SSLContext.getInstance("TLS").apply { init(managers.keyManagers, null, null) }
     }
 
-    val code: String get() = codeFor(keyStore.getCertificate(ALIAS).encoded)
+    val ownCertificateDer: ByteArray get() = keyStore.getCertificate(ALIAS).encoded
 
-    fun codeFor(der: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(der).take(8)
-        .joinToString("") { "%02X".format(it) }.chunked(4).joinToString("-")
+    data class SessionChallenge(val options: List<String>, val answerIndex: Int)
+
+    /** Same deterministic per-session challenge algorithm as windows/security_challenge.py. */
+    fun sessionChallenge(der: ByteArray, nonceHex: String): SessionChallenge {
+        require(der.isNotEmpty()) { "Chứng chỉ TLS rỗng." }
+        require(nonceHex.matches(Regex("[0-9a-f]{32}"))) { "Nonce phiên không hợp lệ." }
+        val nonce = ByteArray(16) { index -> nonceHex.substring(index * 2, index * 2 + 2).toInt(16).toByte() }
+        val domain = "WiCam-Session-Check-v1\u0000".toByteArray(Charsets.UTF_8)
+        val seed = MessageDigest.getInstance("SHA-256").digest(domain + der + byteArrayOf(0) + nonce)
+
+        fun code(label: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(seed + byteArrayOf(0) + "code:$label".toByteArray(Charsets.US_ASCII))
+            val raw = digest.take(4).joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+            return raw.substring(0, 4) + "-" + raw.substring(4, 8)
+        }
+
+        val target = code("target")
+        val values = mutableListOf(target, code("decoy-0"), code("decoy-1"), code("decoy-2"))
+        require(values.toSet().size == 4) { "Không tạo được bốn mã phiên riêng biệt; hãy thử lại." }
+
+        fun orderKey(value: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(seed + byteArrayOf(0) + "order:$value".toByteArray(Charsets.US_ASCII))
+            return digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        }
+        values.sortBy(::orderKey)
+        return SessionChallenge(values, values.indexOf(target))
+    }
 
     fun fingerprint(der: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it) }
+        MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 
     val ownFingerprint: String get() = fingerprint(keyStore.getCertificate(ALIAS).encoded)
 

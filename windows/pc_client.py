@@ -7,6 +7,7 @@ import ssl
 import platform
 import queue
 import re
+import secrets
 import socket
 import threading
 import time
@@ -29,6 +30,8 @@ from sender import SenderState, make_server
 from video_utils import fit_frame
 from mjpeg_reader import MjpegStreamReader
 from connection_utils import make_pair_url, normalize_pairing_code, parse_pair_response
+from security_challenge import build_session_challenge
+from connect_core import create_desktop_identity, create_invite, fingerprint_hex, make_qr_image
 from adb_transport import AdbError, AdbManager, ForwardHandle, download_platform_tools
 from update_checker import check_latest, CURRENT_VERSION, RELEASES_URL
 
@@ -113,6 +116,10 @@ class WiCamClient:
         self.active_adb_forward: Optional[ForwardHandle] = None
         self.closing = threading.Event()
         self.lifecycle_lock = threading.RLock()
+        self.qr_dialog: Optional[tk.Toplevel] = None
+        self.qr_cancel_event: Optional[threading.Event] = None
+        self.qr_photo: Optional[ImageTk.PhotoImage] = None
+        self.qr_status_var: Optional[tk.StringVar] = None
 
         self.mirror_var = tk.BooleanVar(value=False)
         self.rotation = 0
@@ -207,6 +214,7 @@ class WiCamClient:
         self.device_combo.pack(fill="x", pady=(0, 6))
         self.device_combo.bind("<<ComboboxSelected>>", self._on_device_selected)
         ttk.Button(body, text="Tìm lại điện thoại", command=self.discover_devices).pack(fill="x")
+        ttk.Button(body, text="Kết nối nhanh bằng QR", style="Accent.TButton", command=self.connect_by_qr).pack(fill="x", pady=(6, 0))
         if platform.system() == "Windows":
             self.adb_button = ttk.Button(body, text="Tải ADB cho USB (từ Google)", command=self.install_adb)
             self.adb_button.pack(fill="x", pady=(6, 0))
@@ -268,8 +276,40 @@ class WiCamClient:
         self.root.bind("<Escape>", lambda _e: self.root.attributes("-fullscreen", False))
         self.root.bind("<Control-s>", lambda _e: self.save_snapshot())
 
-    def _confirm_code(self, code: str) -> bool:
-        return messagebox.askyesno("Xác minh mã bảo mật", f"{code}\n\nMã này có giống hệt mã trên máy đang gửi không?")
+    def _show_session_challenge(self, payload: tuple[list[str], queue.Queue]) -> None:
+        options, answer = payload
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Xác minh phiên WiCam")
+        dialog.configure(bg=BG)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.protocol("WM_DELETE_WINDOW", lambda: (answer.put(None), dialog.destroy()))
+        tk.Label(
+            dialog,
+            text="CHỌN MÃ KHÁC BIỆT",
+            bg=BG, fg=ACCENT, font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w", padx=18, pady=(18, 6))
+        tk.Label(
+            dialog,
+            text=("Trên thiết bị phát, một trong bốn mã được đánh dấu ◆. "
+                  "Đối chiếu cả bốn mã rồi chọn đúng mã được đánh dấu. "
+                  "Nếu danh sách không trùng khớp, hãy Hủy."),
+            bg=BG, fg=TEXT, justify="left", wraplength=390,
+            font=("Segoe UI", 10),
+        ).pack(fill="x", padx=18, pady=(0, 12))
+        for index, value in enumerate(options):
+            ttk.Button(
+                dialog, text=value, style="Accent.TButton",
+                command=lambda selected=index: (answer.put(selected), dialog.destroy()),
+            ).pack(fill="x", padx=18, pady=4)
+        ttk.Button(
+            dialog, text="Hủy xác minh", command=lambda: (answer.put(None), dialog.destroy()),
+        ).pack(fill="x", padx=18, pady=(10, 18))
+        dialog.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_height()) // 2
+        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
 
     def toggle_fullscreen(self) -> None:
         self.root.attributes("-fullscreen", not self.root.attributes("-fullscreen"))
@@ -492,6 +532,112 @@ class WiCamClient:
                 self.pair_status_var.set(f"Đã chọn {device.get('name')} · nhập PIN đang hiển thị trên điện thoại.")
                 self.status_var.set(f"Đã chọn {device.get('name')} · {device.get('ip')}. PIN sẽ được xác thực trước khi nhận video.")
 
+    def connect_by_qr(self) -> None:
+        if self.running or self.connecting:
+            return
+        device = self.selected_device
+        if not device:
+            messagebox.showinfo("Chưa chọn điện thoại", "Hãy tìm và chọn điện thoại WiCam trước.")
+            return
+        if device.get("transport") != "wifi":
+            messagebox.showinfo(
+                "QR cần kết nối Wi-Fi",
+                "QR Connect hiện dùng địa chỉ LAN. Với USB ADB, tiếp tục dùng PIN và bốn mã xác minh như trước.",
+            )
+            return
+        fingerprint = str(device.get("tls_fingerprint") or device.get("device_id") or "").lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            messagebox.showerror(
+                "Điện thoại chưa hỗ trợ QR Connect",
+                "Thiết bị không cung cấp danh tính Connect Core. Hãy cập nhật APK WiCam Android tương ứng hoặc dùng ghép đôi PIN cũ.",
+            )
+            return
+        try:
+            width, height = (int(part.strip()) for part in self.resolution_var.get().split("x"))
+            preview_fps = int(self.fps_var.get())
+            if width <= 0 or height <= 0 or not 1 <= preview_fps <= 60:
+                raise ValueError
+            base_url = str(device.get("base_url") or "").rstrip("/")
+            parsed = urllib.parse.urlsplit(base_url)
+            host = str(device.get("ip") or parsed.hostname or "")
+            port = int(device.get("port") or parsed.port or 8765)
+            desktop = create_desktop_identity()
+            invite = create_invite(host=host, port=port, tls_fingerprint=fingerprint, desktop_identity=desktop)
+            qr_image = make_qr_image(invite, box_size=7)
+        except Exception as error:
+            messagebox.showerror("Không tạo được mã QR", str(error))
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("WiCam Connect · Quét QR")
+        dialog.configure(bg=BG)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        tk.Label(dialog, text="QUÉT ĐỂ KẾT NỐI", bg=BG, fg=ACCENT,
+                 font=("Segoe UI", 13, "bold")).pack(padx=20, pady=(18, 6))
+        tk.Label(dialog, text=f"Mở WiCam trên điện thoại và chọn ‘Quét QR từ WiCam PC’.\nThiết bị: {device.get('name') or host}",
+                 bg=BG, fg=TEXT, justify="center", wraplength=340,
+                 font=("Segoe UI", 10)).pack(padx=18, pady=(0, 10))
+        qr_image = qr_image.resize((294, 294), Image.Resampling.NEAREST)
+        self.qr_photo = ImageTk.PhotoImage(qr_image)
+        tk.Label(dialog, image=self.qr_photo, bg="white", padx=8, pady=8).pack(padx=18, pady=4)
+        state = tk.StringVar(value="Đang chờ xác nhận từ điện thoại…")
+        self.qr_status_var = state
+        tk.Label(dialog, textvariable=state, bg=BG, fg=MUTED,
+                 font=("Segoe UI", 9)).pack(padx=18, pady=8)
+        ttk.Button(dialog, text="Hủy lời mời", command=lambda: self._cancel_qr_pairing(dialog)).pack(fill="x", padx=18, pady=(0, 18))
+        self.qr_dialog = dialog
+        self.qr_cancel_event = threading.Event()
+        dialog.protocol("WM_DELETE_WINDOW", lambda: self._cancel_qr_pairing(dialog))
+
+        audio_device: Optional[int] = self.output_devices.get(self.audio_device_var.get())
+        if audio_device is None and self.output_devices:
+            audio_device = next(iter(self.output_devices.values()))
+        self.connecting = True
+        self.connection_state_var.set("● CHỜ QUÉT QR")
+        self.connect_button.configure(state="disabled", text="Đang ghép đôi QR…")
+        self.pair_status_var.set("Quét mã QR bằng WiCam Android, xác nhận tên máy tính rồi đối chiếu bốn mã phiên.")
+        self.status_var.set("Lời mời QR dùng một lần, hết hạn sau 120 giây. Chưa truyền media.")
+        threading.Thread(
+            target=self._pair_worker,
+            args=(device.copy(), None, width, height, preview_fps, audio_device),
+            kwargs={"qr_ticket": invite.ticket, "expected_fingerprint": invite.tls_fingerprint,
+                    "qr_cancel_event": self.qr_cancel_event},
+            daemon=True,
+            name="WiCam-qr-pairing",
+        ).start()
+
+    def _cancel_qr_pairing(self, dialog: tk.Toplevel) -> None:
+        if self.qr_cancel_event:
+            self.qr_cancel_event.set()
+        try:
+            if dialog.winfo_exists():
+                dialog.grab_release()
+                dialog.destroy()
+        except tk.TclError:
+            pass
+        if self.qr_dialog is dialog:
+            self.qr_dialog = None
+        self.qr_photo = None
+        if self.connecting and not self.running:
+            self.connecting = False
+            self.connect_button.configure(state="normal", text="Ghép đôi & kết nối")
+            self.connection_state_var.set("● SẴN SÀNG")
+            self.pair_status_var.set("Đã hủy lời mời QR.")
+
+    def _close_qr_dialog(self) -> None:
+        dialog, self.qr_dialog = self.qr_dialog, None
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.grab_release()
+                    dialog.destroy()
+            except tk.TclError:
+                pass
+        self.qr_photo = None
+        self.qr_status_var = None
+
     def copy_obs_url(self) -> None:
         browser_url = self.browser_url
         if not browser_url:
@@ -522,15 +668,17 @@ class WiCamClient:
             messagebox.showerror("Thiết lập không hợp lệ", "Hãy chọn độ phân giải và FPS preview hợp lệ.")
             return
 
-        audio_device: Optional[int] = None
+        audio_device: Optional[int] = self.output_devices.get(self.audio_device_var.get())
         if self.audio_var.get():
             if sd is None:
                 messagebox.showerror("Thiếu thành phần âm thanh", "Cài lại thư viện bằng install.bat.")
                 return
-            audio_device = self.output_devices.get(self.audio_device_var.get())
             if audio_device is None:
                 messagebox.showerror("Chưa chọn thiết bị âm thanh", "Chọn CABLE Input nếu muốn đưa microphone điện thoại vào Discord/Zoom.")
                 return
+        elif audio_device is None and self.output_devices:
+            # Keep a default output available for a phone that is already in Audio Only mode.
+            audio_device = next(iter(self.output_devices.values()))
 
         code_text = self.pairing_code_var.get().strip()
         if code_text:
@@ -575,24 +723,22 @@ class WiCamClient:
         parsed = urllib.parse.urlsplit(url)
         valid_manual = parsed.scheme == "https" and bool(parsed.netloc) and "token=" in parsed.query and parsed.path in ("/", "/index.html", "/video")
         if not valid_manual:
-            messagebox.showerror("Chưa có mã ghép đôi", "Chọn điện thoại và nhập PIN 6 số, hoặc dán URL có token để kết nối thủ công.")
+            messagebox.showerror("Chưa có mã ghép đôi", "Chọn thiết bị USB ADB hoặc Wi-Fi, nhập PIN 6 số và hoàn tất xác minh mã phiên.")
             return
         browser_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/", parsed.query, ""))
         video_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/video", parsed.query, ""))
         audio_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/audio", parsed.query, ""))
-        try:
-            certificate = net.fetch_cert(url)
-        except (OSError, ValueError) as error:
-            messagebox.showerror("Không kết nối được", str(error))
-            return
-        if not self._confirm_code(net.code_for(certificate)):
-            return
-        net.pin(certificate)
-        self._start_streams(video_url, audio_url, browser_url, width, height, preview_fps, audio_device)
+        messagebox.showwarning(
+            "Cần xác minh phiên mới",
+            "Kết nối bằng URL token trực tiếp đã bị vô hiệu hóa trong 1.6.4. "
+            "Hãy chọn thiết bị, nhập PIN và hoàn tất thử thách 4 mã để xác minh cả Wi-Fi lẫn USB.",
+        )
 
     def _pair_worker(
-        self, device: dict[str, Any], code: str, width: int, height: int,
-        preview_fps: int, audio_device: Optional[int]
+        self, device: dict[str, Any], code: Optional[str], width: int, height: int,
+        preview_fps: int, audio_device: Optional[int], *, qr_ticket: Optional[str] = None,
+        expected_fingerprint: Optional[str] = None,
+        qr_cancel_event: Optional[threading.Event] = None
     ) -> None:
         forward_handle: Optional[ForwardHandle] = None
         try:
@@ -611,20 +757,14 @@ class WiCamClient:
                     raise RuntimeError("Thiết bị Wi-Fi không có địa chỉ máy chủ hợp lệ. Hãy tìm điện thoại lại.")
                 transport_label = "Wi-Fi"
 
-            pair_url = make_pair_url(base_url, code)
             certificate = net.fetch_cert(base_url)
-            answer: queue.Queue[bool] = queue.Queue()
-            self.messages.put(("confirm", (net.code_for(certificate), answer)))
-            while answer.empty():
-                if self.closing.wait(0.1):
-                    return
-            if not answer.get():
-                raise RuntimeError("Đã hủy vì mã bảo mật không được xác nhận.")
+            if expected_fingerprint and fingerprint_hex(certificate) != expected_fingerprint:
+                raise RuntimeError("Dấu vân tay TLS không khớp mã QR. Hãy hủy kết nối và tạo QR mới từ đúng điện thoại.")
             net.pin(certificate)
             health_url = base_url.rstrip("/") + "/health"
             health_request = urllib.request.Request(
                 health_url,
-                headers={"User-Agent": "WiCam-Windows/1.6.3", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.6.4", "Cache-Control": "no-store"},
             )
             health: Optional[dict[str, Any]] = None
             health_last_error = "chưa có phản hồi"
@@ -652,16 +792,82 @@ class WiCamClient:
                     f"Không thấy máy chủ WiCam sẵn sàng sau 8 giây ({health_last_error}). "
                     "Giữ WiCam Android đang phát rồi thử lại."
                 )
+            preflight_media_mode = str(health.get("media_mode") or "video_audio")
+            if preflight_media_mode == "audio_only" and audio_device is None:
+                raise RuntimeError(
+                    "Điện thoại đang ở chế độ chỉ âm thanh nhưng máy tính chưa có thiết bị output khả dụng. "
+                    "Chọn/cài thiết bị phát âm thanh rồi kết nối lại; PIN chưa bị sử dụng."
+                )
+
+            if qr_ticket:
+                approval_url = base_url.rstrip("/") + "/qr/status?" + urllib.parse.urlencode({"ticket": qr_ticket})
+                approval_request = urllib.request.Request(
+                    approval_url,
+                    headers={"User-Agent": "WiCam-Windows/1.6.4", "Cache-Control": "no-store"},
+                )
+                approval_deadline = time.monotonic() + 120.0
+                approved = False
+                self.messages.put(("qr_wait", "Đang chờ bạn quét QR và xác nhận trên điện thoại…"))
+                while time.monotonic() < approval_deadline and not self.closing.is_set():
+                    if qr_cancel_event is not None and qr_cancel_event.is_set():
+                        raise RuntimeError("Đã hủy lời mời QR.")
+                    try:
+                        with net.open(approval_request, timeout=2.0) as approval_response:
+                            approval_data = json.loads(approval_response.read(1024).decode("utf-8"))
+                        if approval_data.get("approved") is True:
+                            approved = True
+                            break
+                    except (urllib.error.URLError, TimeoutError, ValueError):
+                        # The service may be restarting; retry until the short invitation expires.
+                        pass
+                    if self.closing.wait(0.4):
+                        return
+                if not approved:
+                    raise RuntimeError("QR chưa được xác nhận hoặc đã hết hạn. Hãy tạo mã mới và thử lại.")
+                self.messages.put(("qr_wait", "Đã xác nhận QR. Đang kiểm tra danh tính và mã phiên…"))
+
+            nonce = secrets.token_hex(16)
+            local_challenge = build_session_challenge(certificate, nonce)
+            challenge_url = base_url.rstrip("/") + "/challenge?" + urllib.parse.urlencode({"nonce": nonce})
+            with net.open(challenge_url, timeout=6) as challenge_response:
+                challenge_payload = json.loads(challenge_response.read(4096).decode("utf-8"))
+            remote_options = challenge_payload.get("options")
+            if remote_options != list(local_challenge.options):
+                raise RuntimeError(
+                    "Bộ mã phiên không trùng với chứng chỉ TLS đã nhận. Có thể bạn đang kết nối nhầm thiết bị "
+                    "hoặc có người can thiệp đường truyền. Hãy hủy kết nối và thử lại."
+                )
+            answer: queue.Queue[Optional[int]] = queue.Queue()
+            self.messages.put(("security_challenge", (list(local_challenge.options), answer)))
+            while answer.empty():
+                if self.closing.wait(0.1):
+                    return
+            selected = answer.get()
+            if selected is None:
+                raise RuntimeError("Đã hủy xác minh mã phiên.")
+            verify_url = base_url.rstrip("/") + "/challenge/verify?" + urllib.parse.urlencode({
+                "nonce": nonce, "choice": selected,
+            })
+            with net.open(verify_url, timeout=5) as verify_response:
+                if verify_response.status != 200:
+                    raise RuntimeError("Mã được chọn không khớp với mã đã đánh dấu trên thiết bị phát.")
+            if qr_ticket:
+                pair_url = base_url.rstrip("/") + "/pair/qr?" + urllib.parse.urlencode({"ticket": qr_ticket, "nonce": nonce})
+            else:
+                if code is None:
+                    raise RuntimeError("Thiếu PIN ghép đôi.")
+                pair_url = make_pair_url(base_url, code, nonce)
 
             request = urllib.request.Request(
                 pair_url,
-                headers={"User-Agent": "WiCam-Windows/1.6.3", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.6.4", "Cache-Control": "no-store"},
             )
             with net.open(request, timeout=6) as response:
                 payload = json.loads(response.read(8192).decode("utf-8"))
             endpoints = parse_pair_response(payload, base_url)
-            if payload.get("paired") is not True:
-                raise RuntimeError("Điện thoại chưa xác nhận ghép đôi.")
+            media_mode = endpoints.get("media_mode", "video_audio")
+            if media_mode == "audio_only" and audio_device is None:
+                raise RuntimeError("Không có thiết bị output để nhận Audio Only.")
             with self.lifecycle_lock:
                 if self.closing.is_set():
                     return
@@ -672,6 +878,7 @@ class WiCamClient:
                     "height": height,
                     "preview_fps": preview_fps,
                     "audio_device": audio_device,
+                    "media_mode": media_mode,
                     "adb_forward": forward_handle,
                     "transport_label": transport_label,
                 }))
@@ -682,8 +889,14 @@ class WiCamClient:
                 error.close()
             except Exception:
                 pass
+            if qr_cancel_event is not None and qr_cancel_event.is_set():
+                return
             if error.code == 403:
-                message = "PIN không hợp lệ, đã dùng, hết hạn hoặc đang tạm khóa. Kiểm tra PIN mới trên điện thoại."
+                message = (
+                    "Lời mời QR đã hết hạn, đã dùng hoặc chưa được xác nhận. Hãy tạo mã mới."
+                    if qr_ticket else
+                    "PIN không hợp lệ, đã dùng, hết hạn hoặc đang tạm khóa. Kiểm tra PIN mới trên điện thoại."
+                )
             else:
                 message = f"Điện thoại trả về HTTP {error.code}."
             self.messages.put(("pair_error", message))
@@ -695,6 +908,8 @@ class WiCamClient:
                 advice = "Kiểm tra cùng Wi-Fi, IP và quyền mạng/firewall."
             self.messages.put(("pair_error", f"Không kết nối được tới điện thoại ({reason}). {advice}"))
         except Exception as error:
+            if qr_cancel_event is not None and qr_cancel_event.is_set():
+                return
             self.messages.put(("pair_error", f"Không ghép đôi được: {error}"))
         finally:
             if forward_handle is not None:
@@ -703,37 +918,51 @@ class WiCamClient:
     def _start_streams(
         self, video_url: str, audio_url: str, browser_url: str,
         width: int, height: int, preview_fps: int, audio_device: Optional[int],
-        connection_label: str = "Wi-Fi"
+        connection_label: str = "Wi-Fi", media_mode: str = "video_audio"
     ) -> None:
+        audio_only = media_mode == "audio_only"
         self.url_var.set(video_url)
-        self.browser_url = f"http://127.0.0.1:{self.relay_server.server_address[1]}/?token={self.relay.token}"
+        self.browser_url = (
+            f"http://127.0.0.1:{self.relay_server.server_address[1]}/?token={self.relay.token}"
+            if video_url else ""
+        )
         self.paired_audio_url = audio_url
         self.pairing_code_var.set("")
-        self.copy_url_button.configure(state="normal")
-        self.pair_status_var.set("ĐÃ GHÉP ĐÔI · PIN đã được xác thực và sử dụng một lần.")
+        self.copy_url_button.configure(state="normal" if video_url else "disabled")
+        self.pair_status_var.set(
+            "ĐÃ GHÉP ĐÔI · CHỈ ÂM THANH" if audio_only
+            else "ĐÃ GHÉP ĐÔI · PIN đã được xác thực và sử dụng một lần."
+        )
         video_stop_event = threading.Event()
         self.stop_event = video_stop_event
         audio_stop_event = threading.Event()
         self.audio_stop_event = audio_stop_event
         self.running = True
-        self.connection_state_var.set("● ĐANG KẾT NỐI")
-        self.connect_button.configure(state="disabled", text="Đang kết nối…")
+        self.connection_state_var.set("● ĐANG PHÁT ÂM THANH" if audio_only else "● ĐANG KẾT NỐI")
+        self.connect_button.configure(state="disabled", text="Đang nhận âm thanh…" if audio_only else "Đang kết nối…")
         self.stop_button.configure(state="normal")
-        self.status_var.set(f"PIN hợp lệ. Đang mở luồng video qua {connection_label}…")
-        self.metrics_var.set("FPS: đo trong 1 giây đầu  ·  Bitrate: đo trong 1 giây đầu")
-        self.worker = threading.Thread(
-            target=self._stream_worker,
-            args=(video_url, width, height, preview_fps, video_stop_event),
-            daemon=True,
-            name="WiCam-video",
+        self.status_var.set(
+            f"Đang nhận microphone qua {connection_label}. Không truyền hình ảnh."
+            if audio_only else f"PIN hợp lệ. Đang mở luồng video qua {connection_label}…"
         )
-        self.worker.start()
-        parts = urllib.parse.urlsplit(video_url)
+        self.metrics_var.set("AUDIO ONLY · Không có luồng hình ảnh" if audio_only else "FPS: đo trong 1 giây đầu  ·  Bitrate: đo trong 1 giây đầu")
+        if video_url:
+            self.worker = threading.Thread(
+                target=self._stream_worker,
+                args=(video_url, width, height, preview_fps, video_stop_event),
+                daemon=True,
+                name="WiCam-video",
+            )
+            self.worker.start()
+            parts = urllib.parse.urlsplit(video_url)
+        else:
+            parts = urllib.parse.urlsplit(audio_url)
+            self.preview_label.configure(image="", text="CHỈ CÓ ÂM THANH", fg=ACCENT)
         self.peer = (f"https://{parts.netloc}", urllib.parse.parse_qs(parts.query)["token"][0])
         if self.active_adb_forward is not None:
             self.usb_serial = self.active_adb_forward.serial
         threading.Thread(target=self._session_worker, args=(*self.peer, video_stop_event), daemon=True).start()
-        if audio_device is not None and self.audio_var.get():
+        if audio_device is not None and (self.audio_var.get() or audio_only):
             self.audio_worker = threading.Thread(
                 target=self._audio_worker,
                 args=(audio_url, audio_device, audio_stop_event),
@@ -926,7 +1155,7 @@ class WiCamClient:
         while not stop_event.is_set():
             response = None
             try:
-                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.6.3"})
+                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.6.4"})
                 response = net.open(request, timeout=3)
                 with self.audio_response_lock:
                     self.audio_response = response
@@ -1042,9 +1271,12 @@ class WiCamClient:
                 elif kind == "swap":
                     if message is self.stop_event and self.running:
                         self.become_sender()
-                elif kind == "confirm":
-                    code, answer = message
-                    answer.put(self._confirm_code(code))
+                elif kind == "security_challenge":
+                    self._show_session_challenge(message)
+                elif kind == "qr_wait":
+                    self.pair_status_var.set(str(message))
+                    if self.qr_status_var is not None:
+                        self.qr_status_var.set(str(message))
                 elif kind == "adb_ready":
                     self.status_var.set(str(message))
                     self.adb_button.configure(state="normal")
@@ -1059,17 +1291,22 @@ class WiCamClient:
                         self.connection_state_var.set("● ĐANG KẾT NỐI LẠI")
                     self.status_var.set(text)
                 elif kind == "paired":
+                    self._close_qr_dialog()
                     self.connecting = False
                     self.connect_button.configure(state="disabled", text="Đã ghép đôi · đang kết nối")
                     data = message
                     self.active_adb_forward = data.get("adb_forward")
+                    if data.get("media_mode") == "audio_only":
+                        self.audio_var.set(True)
                     self._start_streams(
                         data["video_url"], data["audio_url"], data["browser_url"],
                         int(data["width"]), int(data["height"]), int(data["preview_fps"]),
-                        data["audio_device"], str(data.get("transport_label") or "Wi-Fi")
+                        data["audio_device"], str(data.get("transport_label") or "Wi-Fi"),
+                        str(data.get("media_mode") or "video_audio")
                     )
                     self.pair_status_var.set(f"ĐÃ GHÉP ĐÔI · {data['device']} · {data.get('transport_label', 'Wi-Fi')}.")
                 elif kind == "pair_error":
+                    self._close_qr_dialog()
                     self.connecting = False
                     self.connection_state_var.set("● SẴN SÀNG")
                     self.connect_button.configure(state="normal", text="Ghép đôi & kết nối")
