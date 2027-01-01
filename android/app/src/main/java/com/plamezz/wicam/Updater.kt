@@ -19,33 +19,43 @@ import kotlin.concurrent.thread
 
 /** Checks GitHub Releases, downloads the APK, verifies SHA-256, then opens Android's installer. */
 class Updater(private val activity: Activity) {
-    private var busy = false
+    @Volatile private var busy = false
 
     fun check(manual: Boolean) {
         if (busy) return
         busy = true
         thread {
             try {
-                val release = JSONObject(open("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest")
-                    .inputStream.bufferedReader().use { it.readText() })
+                val release = JSONObject(readText("https://api.github.com/repos/${BuildConfig.UPDATE_REPO}/releases/latest"))
                 val tag = release.getString("tag_name")
                 val assets = release.getJSONArray("assets")
                 val urls = (0 until assets.length()).map { assets.getJSONObject(it) }
                     .associate { it.getString("name") to it.getString("browser_download_url") }
                 val apk = urls["WiCam.apk"]
                 val sums = urls["SHA256SUMS.txt"]
-                if (apk != null && sums != null && isNewer(tag, BuildConfig.VERSION_NAME)) {
+                val buildInfoUrl = urls["build-info.json"]
+                val latestBuildCode = buildInfoUrl?.let { url ->
+                    runCatching {
+                        JSONObject(readText(url)).optInt("version_code", 0)
+                    }.getOrDefault(0)
+                } ?: 0
+                val isUpdate = if (latestBuildCode > 0) {
+                    latestBuildCode > BuildConfig.VERSION_CODE
+                } else {
+                    isNewer(tag, BuildConfig.VERSION_NAME)
+                }
+                if (apk != null && sums != null && isUpdate) {
                     ui {
                         AlertDialog.Builder(activity)
-                            .setTitle("Có bản mới $tag")
-                            .setMessage(release.optString("body").take(600))
-                            .setPositiveButton("Cập nhật") { _, _ -> install(apk, sums) }
-                            .setNegativeButton("Để sau", null)
+                            .setTitle(UiText.get(activity, "update_available_title").replace("{version}", tag))
+                            .setMessage(release.optString("body").take(600).ifBlank { UiText.get(activity, "update_available_message") })
+                            .setPositiveButton(UiText.get(activity, "update_install")) { _, _ -> install(apk, sums) }
+                            .setNegativeButton(UiText.get(activity, "update_later"), null)
                             .show()
                     }
-                } else if (manual) toast("Bạn đang dùng bản mới nhất.")
+                } else if (manual) toast(UiText.get(activity, "update_latest"))
             } catch (error: Exception) {
-                if (manual) toast("Không kiểm tra được cập nhật: ${error.localizedMessage}")
+                if (manual) toast(UiText.get(activity, "update_check_failed").replace("{reason}", error.localizedMessage ?: error.javaClass.simpleName))
             } finally {
                 busy = false
             }
@@ -65,7 +75,7 @@ class Updater(private val activity: Activity) {
     private fun install(apkUrl: String, sumsUrl: String) {
         if (!activity.packageManager.canRequestPackageInstalls()) {
             pending = apkUrl to sumsUrl
-            toast("Hãy cho phép WiCam cài ứng dụng, rồi quay lại.")
+            toast(UiText.get(activity, "update_install_permission"))
             activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")))
             return
         }
@@ -73,15 +83,15 @@ class Updater(private val activity: Activity) {
         val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
         val cancelled = AtomicBoolean(false)
         val dialog = AlertDialog.Builder(activity)
-            .setTitle("Đang tải bản cập nhật")
-            .setMessage("Đang kết nối...")
+            .setTitle(UiText.get(activity, "update_downloading"))
+            .setMessage(UiText.get(activity, "update_connecting"))
             .setView(bar)
             .setCancelable(false)
-            .setNegativeButton("Hủy") { _, _ -> cancelled.set(true) }
+            .setNegativeButton(UiText.get(activity, "update_cancel")) { _, _ -> cancelled.set(true) }
             .show()
         thread {
             try {
-                val expected = open(sumsUrl).inputStream.bufferedReader().use { it.readText() }
+                val expected = readText(sumsUrl)
                     .lineSequence().first { it.trim().endsWith("WiCam.apk") }.trim().substringBefore(' ').lowercase()
                 val folder = File(activity.cacheDir, "updates").apply { mkdirs() }
                 val file = File(folder, "WiCam.apk")
@@ -97,23 +107,27 @@ class Updater(private val activity: Activity) {
                     var done = if (resumed) have else 0L
                     val total = done + connection.contentLengthLong
                     var shown = 0L
-                    connection.inputStream.use { input ->
-                        FileOutputStream(part, resumed).use { output ->
-                            val buffer = ByteArray(128 * 1024)
-                            while (!cancelled.get()) {
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                output.write(buffer, 0, count)
-                                done += count
-                                val now = System.currentTimeMillis()
-                                if (now - shown > 300 && total > 0) {
-                                    shown = now
-                                    val percent = (done * 100 / total).toInt()
-                                    val text = "%d%% · %.1f / %.1f MB".format(percent, done / 1e6, total / 1e6)
-                                    ui { bar.progress = percent; dialog.setMessage(text) }
+                    try {
+                        connection.inputStream.use { input ->
+                            FileOutputStream(part, resumed).use { output ->
+                                val buffer = ByteArray(128 * 1024)
+                                while (!cancelled.get()) {
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    output.write(buffer, 0, count)
+                                    done += count
+                                    val now = System.currentTimeMillis()
+                                    if (now - shown > 300 && total > 0) {
+                                        shown = now
+                                        val percent = (done * 100 / total).toInt()
+                                        val text = "%d%% · %.1f / %.1f MB".format(percent, done / 1e6, total / 1e6)
+                                        ui { bar.progress = percent; dialog.setMessage(text) }
+                                    }
                                 }
                             }
                         }
+                    } finally {
+                        connection.disconnect()
                     }
                     if (cancelled.get()) return@thread
                     if (sha256(part) != expected) {
@@ -129,7 +143,7 @@ class Updater(private val activity: Activity) {
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
                 }
             } catch (error: Exception) {
-                toast("Cập nhật thất bại: ${error.localizedMessage}")
+                toast(UiText.get(activity, "update_failed").replace("{reason}", error.localizedMessage ?: error.javaClass.simpleName))
             } finally {
                 busy = false
                 ui { dialog.dismiss() }
@@ -155,14 +169,26 @@ class Updater(private val activity: Activity) {
             connectTimeout = 8000
             readTimeout = 20000
             setRequestProperty("User-Agent", "WiCam-Android")
+            setRequestProperty("Cache-Control", "no-cache")
         }
 
+    private fun readText(url: String): String {
+        val connection = open(url)
+        return try {
+            connection.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     private fun isNewer(tag: String, current: String): Boolean {
-        fun parse(value: String) = Regex("v?(\\d+)\\.(\\d+)\\.(\\d+)").matchEntire(value)
-            ?.groupValues?.drop(1)?.map { it.toInt() }
-        val a = parse(tag) ?: return false
-        val b = parse(current) ?: return false
-        for (i in 0..2) if (a[i] != b[i]) return a[i] > b[i]
+        fun parse(value: String): List<Int>? = Regex("[vV]?(\\d+)\\.(\\d+)\\.(\\d+)")
+            .matchEntire(value.trim())?.groupValues?.drop(1)?.map { it.toIntOrNull() ?: return null }
+        val latest = parse(tag) ?: return false
+        val installed = parse(current) ?: return false
+        for (index in 0..2) {
+            if (latest[index] != installed[index]) return latest[index] > installed[index]
+        }
         return false
     }
 

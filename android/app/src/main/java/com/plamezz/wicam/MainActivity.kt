@@ -148,6 +148,7 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(BG)
             isVerticalScrollBarEnabled = false
             clipToPadding = false
+            isFillViewport = true
         }
         val page = column().apply { setBackgroundColor(BG) }
         ViewCompat.setOnApplyWindowInsetsListener(page) { view, insets ->
@@ -192,7 +193,7 @@ class MainActivity : ComponentActivity() {
             background = card(0xFF05090E.toInt(), 16)
             clipToOutline = true
         }
-        val previewHeight = minOf(resources.displayMetrics.heightPixels * 5 / 10, dp(280))
+        val previewHeight = minOf((resources.displayMetrics.heightPixels * 0.46f).toInt(), dp(340)).coerceAtLeast(dp(200))
         previewCard.addView(previewView, LinearLayout.LayoutParams(-1, previewHeight).apply { topMargin = dp(10) })
         root.addView(previewCard, spaced(12))
 
@@ -216,7 +217,7 @@ class MainActivity : ComponentActivity() {
         modeButton = tile(UiText.get(this, "camera_mode")) { toggleMediaMode() }
         root.addView(modeButton, spaced(10))
         streamButton = tile(UiText.get(this, "start_camera")) { toggleStreaming() }.apply {
-            textSize = 15f; minHeight = dp(58); paint(this, ON)
+            textSize = 16f; minHeight = dp(62); minimumHeight = dp(62); paint(this, ON)
         }
         root.addView(streamButton, spaced(8))
 
@@ -465,13 +466,14 @@ class MainActivity : ComponentActivity() {
     private fun spaced(top: Int) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
     private fun card(color: Int, radius: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
     private fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
-        text = value; textSize = size; setTextColor(color)
+        text = value; textSize = size.coerceAtLeast(11f); setTextColor(color)
         if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
     }
     private fun paint(button: Button, color: Int) { button.background = card(color, 16) }
     private fun tile(value: String, action: () -> Unit) = Button(this).apply {
-        text = value; textSize = 13f; isAllCaps = false; setTextColor(TEXT)
-        minHeight = dp(52); stateListAnimator = null
+        text = value; textSize = 14f; isAllCaps = false; setTextColor(TEXT)
+        minHeight = dp(58); minimumHeight = dp(58); stateListAnimator = null
+        setPadding(dp(16), dp(12), dp(16), dp(12))
         paint(this, TILE)
         setOnClickListener { action() }
     }

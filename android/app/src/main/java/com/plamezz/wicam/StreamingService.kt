@@ -86,6 +86,15 @@ class StreamingService : LifecycleService() {
     private val audioNumber = AtomicLong(0)
     private val accessToken = UUID.randomUUID().toString().replace("-", "").take(24)
     val sessionToken: String get() = accessToken
+    private val installationId: String by lazy {
+        val prefs = getSharedPreferences("wicam_identity", MODE_PRIVATE)
+        prefs.getString("installation_id", null)?.takeIf { value ->
+            runCatching { UUID.fromString(value).toString().equals(value, ignoreCase = true) }.getOrDefault(false)
+        }
+            ?: UUID.randomUUID().toString().lowercase(Locale.US).also {
+                prefs.edit().putString("installation_id", it).apply()
+            }
+    }
     private val audioHistory = ArrayDeque<AudioPacket>()
     private val audioHistoryLock = Any()
     private val secureRandom = SecureRandom()
@@ -297,6 +306,8 @@ class StreamingService : LifecycleService() {
             .put("app", "WiCam")
             .put("paired", true)
             .put("device", Build.MODEL)
+            .put("installation_id", installationId)
+            .put("tls_fingerprint", Tls.ownFingerprint)
             .put("video_url", if (audioOnlyMode) "" else "$endpointBase/video?token=$accessToken")
             .put("audio_url", "$endpointBase/audio?token=$accessToken")
             .put("browser_url", if (audioOnlyMode) "" else "$endpointBase/?token=$accessToken")
@@ -343,6 +354,8 @@ class StreamingService : LifecycleService() {
         .put("app", "WiCam")
         .put("paired", true)
         .put("device", Build.MODEL)
+        .put("installation_id", installationId)
+        .put("tls_fingerprint", Tls.ownFingerprint)
         .put("video_url", if (audioOnlyMode) "" else "$endpointBase/video?token=$accessToken")
         .put("audio_url", "$endpointBase/audio?token=$accessToken")
         .put("browser_url", if (audioOnlyMode) "" else "$endpointBase/?token=$accessToken")
@@ -614,6 +627,7 @@ class StreamingService : LifecycleService() {
             val server = MjpegServer(
                 SERVER_PORT,
                 accessToken,
+                installationId = installationId,
                 frameProvider = { latestFrame.get() },
                 videoActiveProvider = { !audioOnlyMode },
                 audioProvider = { afterSequence -> nextAudioPacket(afterSequence) },
@@ -625,7 +639,9 @@ class StreamingService : LifecycleService() {
                 pairingExchangeProvider = { code, requestHost, nonce -> exchangePairingCode(code, requestHost, nonce) },
                 qrStatusProvider = { ticket, requestHost -> isQrInviteApproved(ticket, requestHost) },
                 qrPairingExchangeProvider = { ticket, requestHost, nonce -> exchangeQrInvite(ticket, requestHost, nonce) },
-                webrtcOfferProvider = { offer -> createLocalWebRtcAnswer(offer) }
+                webrtcOfferProvider = { offer -> createLocalWebRtcAnswer(offer) },
+                securityQuarantineProvider = { reason -> quarantineFromDesktop(reason) },
+                securityAlertProvider = { peer -> notifySecurityAlert(peer) }
             )
             server.start()
             mjpegServer = server
@@ -999,6 +1015,65 @@ class StreamingService : LifecycleService() {
         stopStreamingNow()
     }
 
+    private fun quarantineFromDesktop(reason: String) {
+        Log.e(TAG, "Security quarantine requested by the paired desktop: ${reason.take(96)}")
+        notifySecurityQuarantine(reason)
+        mainHandler.post { stopStreamingNow() }
+    }
+
+    private fun notifySecurityQuarantine(reason: String) {
+        try {
+            val manager = getSystemService(NotificationManager::class.java)
+            val channelId = "wicam_security"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.createNotificationChannel(NotificationChannel(
+                    channelId, UiText.get(this, "security_alert_title"), NotificationManager.IMPORTANCE_HIGH
+                ).apply { description = UiText.get(this, "security_quarantine_title") })
+            }
+            val open = PendingIntent.getActivity(this, 20,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            manager.notify(8767, NotificationCompat.Builder(this, channelId)
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setContentTitle(UiText.get(this, "security_quarantine_title"))
+                .setContentText(UiText.get(this, "security_quarantine_message").replace("{reason}", reason.take(96)))
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build())
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not show WiCam quarantine notification", error)
+        }
+    }
+
+    private fun notifySecurityAlert(peer: String) {
+        try {
+            val manager = getSystemService(NotificationManager::class.java)
+            val channelId = "wicam_security"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.createNotificationChannel(NotificationChannel(
+                    channelId, UiText.get(this, "security_alert_title"), NotificationManager.IMPORTANCE_HIGH
+                ).apply { description = UiText.get(this, "security_alert_message").replace("{peer}", "WiCam") })
+            }
+            val open = PendingIntent.getActivity(this, 19,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            manager.notify(8766, NotificationCompat.Builder(this, channelId)
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setContentTitle(UiText.get(this, "security_alert_title"))
+                .setContentText(UiText.get(this, "security_alert_content").replace("{peer}", peer.take(72)))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(
+                    UiText.get(this, "security_alert_message").replace("{peer}", peer.take(96))
+                ))
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build())
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not show WiCam security notification", error)
+        }
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java)
@@ -1064,7 +1139,8 @@ class StreamingService : LifecycleService() {
                                 .put("port", SERVER_PORT)
                                 .put("base_url", "https://$ip:$SERVER_PORT")
                                 .put("pairing_required", true)
-                                .put("device_id", Tls.ownFingerprint)
+                                .put("device_id", installationId)
+                                .put("installation_id", installationId)
                                 .put("tls_fingerprint", Tls.ownFingerprint)
                                 .put("connect_protocol", 1)
                                 .toString()
@@ -1138,6 +1214,7 @@ $('match').addEventListener('click',async()=>{try{if(!nonce||index>=4)throw new 
 private class MjpegServer(
     private val port: Int,
     private val token: String,
+    private val installationId: String,
     private val frameProvider: () -> FramePacket?,
     private val videoActiveProvider: () -> Boolean,
     private val audioProvider: (Long) -> AudioPacket?,
@@ -1149,7 +1226,9 @@ private class MjpegServer(
     private val pairingExchangeProvider: (String, String?, String) -> String?,
     private val qrStatusProvider: (String, String?) -> Boolean,
     private val qrPairingExchangeProvider: (String, String?, String) -> String?,
-    private val webrtcOfferProvider: (String) -> String?
+    private val webrtcOfferProvider: (String) -> String?,
+    private val securityQuarantineProvider: (String) -> Unit,
+    private val securityAlertProvider: (String) -> Unit
 ) {
     @Volatile private var running = false
     @Volatile private var serverSocket: java.net.ServerSocket? = null
@@ -1158,6 +1237,27 @@ private class MjpegServer(
     val hasVideoClients: Boolean get() = activeVideoClients.get() > 0
     private val clients = java.util.concurrent.ConcurrentHashMap.newKeySet<java.net.Socket>()
     private val maxClients = 16  // browsers open spare connections
+    private val failedAuthByIp = java.util.concurrent.ConcurrentHashMap<String, java.util.ArrayDeque<Long>>()
+    private val blockedUntilByIp = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var lastAuthorizedPeerIp: String? = null
+
+    private fun isPeerBlocked(ip: String): Boolean =
+        (blockedUntilByIp[ip] ?: 0L) > System.currentTimeMillis()
+
+    private fun registerFailedAuth(ip: String): Boolean {
+        val now = System.currentTimeMillis()
+        val attempts = failedAuthByIp.computeIfAbsent(ip) { java.util.ArrayDeque<Long>() }
+        synchronized(attempts) {
+            while (attempts.isNotEmpty() && now - (attempts.peekFirst() ?: now) > 60_000L) attempts.removeFirst()
+            attempts.addLast(now)
+            if (attempts.size >= 8) {
+                blockedUntilByIp[ip] = now + 60_000L
+                attempts.clear()
+                return true
+            }
+        }
+        return false
+    }
 
     fun start() {
         if (running) return
@@ -1239,6 +1339,11 @@ private class MjpegServer(
             client.keepAlive = true
             client.sendBufferSize = 64 * 1024
         } catch (_: Exception) {}
+        val peerIp = client.inetAddress?.hostAddress ?: "unknown"
+        if (isPeerBlocked(peerIp)) {
+            try { client.close() } catch (_: Exception) {}
+            return
+        }
         if (redirectPlainHttp(client)) return
         val secured = try { Tls.wrap(client) } catch (error: Exception) {
             Log.w("WiCam", "TLS không khởi tạo được", error)
@@ -1274,6 +1379,8 @@ private class MjpegServer(
                         .put("app", "WiCam")
                         .put("ready", running)
                         .put("streaming", true)
+                        .put("installation_id", installationId)
+                        .put("tls_fingerprint", Tls.ownFingerprint)
                         .put("media_mode", if (videoActiveProvider()) "video_audio" else "audio_only")
                         .toString()
                         .toByteArray(Charsets.UTF_8)
@@ -1369,8 +1476,29 @@ private class MjpegServer(
                 }
 
                 if (!MessageDigest.isEqual(token.toByteArray(), suppliedToken.toByteArray())) {
+                    if (registerFailedAuth(peerIp)) {
+                        securityAlertProvider(peerIp)
+                        // Only a previously authenticated peer can trigger a camera-wide
+                        // fail-closed stop. Untrusted scanners are rate-limited and notified
+                        // without gaining a trivial remote kill switch.
+                        if (peerIp == lastAuthorizedPeerIp) {
+                            securityQuarantineProvider("Repeated invalid session-token requests from the previously authenticated peer")
+                        }
+                    }
                     val out = socket.getOutputStream()
                     out.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+                lastAuthorizedPeerIp = peerIp
+                failedAuthByIp.remove(peerIp)
+
+                if (method == "POST" && path == "/security/quarantine") {
+                    val reason = query.split('&').firstOrNull { it.startsWith("reason=") }
+                        ?.substringAfter('=')?.take(96) ?: "peer identity mismatch"
+                    securityQuarantineProvider(reason)
+                    val out = socket.getOutputStream()
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     out.flush()
                     return
                 }

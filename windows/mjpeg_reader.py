@@ -30,7 +30,7 @@ class MjpegStreamReader:
         request = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "WiCam-Windows/1.6.4",
+                "User-Agent": "WiCam-Windows/1.6.6",
                 "Accept": "multipart/x-mixed-replace",
                 "Cache-Control": "no-cache",
             },

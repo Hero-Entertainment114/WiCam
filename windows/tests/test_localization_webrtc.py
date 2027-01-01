@@ -71,3 +71,22 @@ def test_android_translation_maps_have_no_duplicate_keys() -> None:
     for language, body in blocks:
         keys = re.findall(r'"([a-z0-9_]+)" to "', body)
         assert len(keys) == len(set(keys)), f"Duplicate Android translations in {language}"
+
+
+
+def test_android_updater_strings_are_localized_for_all_five_languages() -> None:
+    import re
+
+    source = (ROOT / "android/app/src/main/java/com/plamezz/wicam/UiText.kt").read_text(encoding="utf-8")
+    blocks = re.findall(r'"(en|vi|ja|ko|zh)" to mapOf\((.*?)\n        \)(?:,|\n)', source, flags=re.S)
+    required = {
+        "update_title", "update_available_title", "update_available_message", "update_install",
+        "update_later", "update_latest", "update_check_failed", "update_downloading",
+        "update_connecting", "update_cancel", "update_install_permission", "update_failed",
+        "security_alert_title", "security_alert_content", "security_alert_message",
+        "security_quarantine_title", "security_quarantine_message",
+    }
+    assert len(blocks) == 5
+    for language, body in blocks:
+        keys = set(re.findall(r'"([a-z0-9_]+)" to "', body))
+        assert required <= keys, language

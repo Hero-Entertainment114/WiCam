@@ -286,7 +286,8 @@ def test_android_updater_uses_atomic_cancel_flag_not_local_volatile() -> None:
     updater = (ANDROID_APP / "java/com/plamezz/wicam/Updater.kt").read_text(encoding="utf-8")
     assert "import java.util.concurrent.atomic.AtomicBoolean" in updater
     assert "val cancelled = AtomicBoolean(false)" in updater
-    assert ".setNegativeButton(\"Hủy\") { _, _ -> cancelled.set(true) }" in updater
+    assert 'UiText.get(activity, "update_cancel")' in updater
+    assert ".setNegativeButton(UiText.get(activity, \"update_cancel\")) { _, _ -> cancelled.set(true) }" in updater
     assert "while (!cancelled.get())" in updater
     assert "if (cancelled.get()) return@thread" in updater
     assert "@Volatile var cancelled" not in updater
@@ -294,7 +295,7 @@ def test_android_updater_uses_atomic_cancel_flag_not_local_volatile() -> None:
 
 def test_release_workflow_validates_all_signing_secrets_before_release_build() -> None:
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    block = workflow.split("- name: Restore and validate release signing key", 1)[1].split("- name:", 1)[0]
+    block = workflow.split("- name: Restore signing key", 1)[1].split("- name:", 1)[0]
     for secret in ("KEYSTORE_BASE64", "KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD"):
         assert secret in block
     assert "keytool -list" in block
@@ -333,3 +334,54 @@ def test_audio_only_mode_switch_stops_old_service_before_rendering_new_mode() ->
     method = MAIN_ACTIVITY.split("private fun toggleMediaMode()", 1)[1].split("private fun applyVideoPreset()", 1)[0]
     assert method.index("service?.stopStreamingNow()") < method.index("\n        render()")
     assert "settings().edit().putBoolean(\"audio_only\", audioOnlyMode).apply()" in method
+
+
+def test_android_health_and_discovery_expose_stable_installation_identity() -> None:
+    assert '.put("installation_id", installationId)' in STREAMING_SERVICE
+    assert '.put("tls_fingerprint", Tls.ownFingerprint)' in STREAMING_SERVICE
+    assert 'path == "/security/quarantine"' in STREAMING_SERVICE
+    assert "registerFailedAuth" in STREAMING_SERVICE
+
+def test_desktop_dpi_and_accessibility_scaling_are_enabled() -> None:
+    assert "SetProcessDpiAwarenessContext" in PC_CLIENT
+    assert "self.ui_font" in PC_CLIENT
+    assert "sidebar_width" in PC_CLIENT
+
+
+def test_android_controls_keep_accessible_text_and_fill_viewport() -> None:
+    assert "isFillViewport = true" in MAIN_ACTIVITY
+    assert "size.coerceAtLeast(11f)" in MAIN_ACTIVITY
+
+
+def test_android_updater_uses_build_code_and_always_disconnects_http() -> None:
+    updater = (ANDROID_APP / "java/com/plamezz/wicam/Updater.kt").read_text(encoding="utf-8")
+    assert 'latestBuildCode > BuildConfig.VERSION_CODE' in updater
+    assert 'isNewer(tag, BuildConfig.VERSION_NAME)' in updater
+    assert 'private fun readText(url: String)' in updater
+    assert 'connection.disconnect()' in updater
+    assert '@Volatile private var busy = false' in updater
+
+
+def test_desktop_automatically_refreshes_device_discovery_without_interrupting_stream() -> None:
+    assert 'self.root.after(15000, self._auto_discover_devices)' in PC_CLIENT
+    assert 'if not self.running and not self.connecting:' in PC_CLIENT
+    assert 'self.discover_devices(quiet=True)' in PC_CLIENT
+    assert 'self.root.after(15000, self._auto_discover_devices)' in PC_CLIENT
+
+
+
+def test_security_monitor_pauses_after_repeated_high_latency_and_identity_mismatch() -> None:
+    monitor = (ROOT / "windows/security_monitor.py").read_text(encoding="utf-8")
+    assert "rtt_ms >= 2500.0" in monitor
+    assert "self._slow_samples >= 4" in monitor
+    assert '"device_identity_changed"' in monitor
+    assert '"tls_identity_changed"' in monitor
+    assert '"connection_unstable"' in monitor
+
+
+
+def test_android_only_quarantines_after_repeated_failures_from_authenticated_peer() -> None:
+    assert "lastAuthorizedPeerIp" in STREAMING_SERVICE
+    assert "if (peerIp == lastAuthorizedPeerIp)" in STREAMING_SERVICE
+    assert "securityQuarantineProvider(\"Repeated invalid session-token requests" in STREAMING_SERVICE
+    assert "Untrusted scanners are rate-limited and notified" in STREAMING_SERVICE

@@ -65,13 +65,13 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
         })
         address = field(t("receiver_address"), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI, top)
         val topActions = LinearLayout(activity).apply { orientation = HORIZONTAL }
-        topActions.addView(styledButton(t("receiver_search")) { find() }, LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(5) })
-        topActions.addView(styledButton(t("receiver_connect")) { if (connection == null) connect() else stop() }, LayoutParams(0, dp(48), 1f).apply { leftMargin = dp(5) })
+        topActions.addView(styledButton(t("receiver_search")) { find() }, LayoutParams(0, dp(54), 1f).apply { rightMargin = dp(5) })
+        topActions.addView(styledButton(t("receiver_connect")) { if (connection == null) connect() else stop() }, LayoutParams(0, dp(54), 1f).apply { leftMargin = dp(5) })
         top.addView(topActions, LayoutParams(-1, -2).apply { topMargin = dp(8) })
         pin = field(t("receiver_pin"), InputType.TYPE_CLASS_NUMBER, top)
         top.addView(styledButton(t("receiver_switch")) {
             peer?.let { onSwap(it) } ?: run { status.text = t("receiver_idle") }
-        }, LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+        }, LayoutParams(-1, dp(54)).apply { topMargin = dp(8) })
         addView(top, LayoutParams(-1, -2))
 
         status = TextView(activity).apply {
@@ -100,7 +100,9 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
         setColor(color); cornerRadius = dp(radius).toFloat()
     }
     private fun styledButton(textValue: String, action: () -> Unit) = Button(activity).apply {
-        text = textValue; isAllCaps = false; textSize = 12f; setTextColor(0xFFF2F5F8.toInt())
+        text = textValue; isAllCaps = false; textSize = 14f; setTextColor(0xFFF2F5F8.toInt())
+        minHeight = dp(54); minimumHeight = dp(54)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
         background = rounded(0xFF222C3A.toInt(), 14); stateListAnimator = null
         setOnClickListener { action() }
     }
@@ -109,7 +111,7 @@ class ReceiverView(private val activity: Activity) : LinearLayout(activity) {
         textSize = 14f; setPadding(dp(13), dp(12), dp(13), dp(12))
         setTextColor(0xFFF2F5F8.toInt()); setHintTextColor(0xFF93A3B8.toInt())
         background = rounded(0xFF222C3A.toInt(), 12)
-        parent.addView(this, LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+        parent.addView(this, LayoutParams(-1, dp(54)).apply { topMargin = dp(8) })
     }
 
     private fun show(id: Int, message: String) = activity.runOnUiThread { if (id == session) status.text = message }

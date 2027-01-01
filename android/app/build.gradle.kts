@@ -5,6 +5,13 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val wicamVersion = rootProject.file("../VERSION").readText().trim().also {
+    require(Regex("\\d+\\.\\d+\\.\\d+").matches(it)) { "VERSION must use MAJOR.MINOR.PATCH" }
+}
+val wicamVersionCode = rootProject.file("../VERSION_CODE").readText().trim().toInt().also {
+    require(it > 0) { "VERSION_CODE must be a positive integer" }
+}
+
 android {
     namespace = "com.plamezz.wicam"
     compileSdk = 36
@@ -13,8 +20,8 @@ android {
         applicationId = "com.plamezz.wicam"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.6.4"
+        versionCode = wicamVersionCode
+        versionName = wicamVersion
         val repo = System.getenv("GITHUB_REPOSITORY") ?: "Hero-Entertainment114/WiCam"
         buildConfigField("String", "UPDATE_REPO", "\"$repo\"")
     }

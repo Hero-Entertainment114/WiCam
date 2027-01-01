@@ -1,150 +1,58 @@
-# WiCam
+# WiCam 1.6.6
 
-**将 Android 手机变成 Windows 电脑的网络摄像头。** WiCam 也可以把电脑摄像头发送到另一台 WiCam 设备。
+**将 Android 手机用作电脑的摄像头和麦克风。** WiCam 支持 QR 配对、局域网设备发现、USB ADB 连接、实时预览以及音视频设置。
 
-[下载最新版本](https://github.com/Hero-Entertainment114/WiCam/releases/latest) · [报告问题](https://github.com/Hero-Entertainment114/WiCam/issues)
+- 版本：`1.6.6` · Android `versionCode`：`197`
+- 下载地址：[GitHub Releases](https://github.com/Hero-Entertainment114/WiCam/releases)
 
-## WiCam 功能
+## 下载包
 
-- 在 Windows 电脑上实时使用 Android 手机摄像头。
-- 通过同一 Wi-Fi 网络，或使用 USB 数据线、Android USB 调试和 ADB 连接。
-- 扫描二维码或使用 PIN 完成设备配对。
-- 将电脑摄像头和麦克风发送到另一台 WiCam 设备。
-- 在电脑上接收手机麦克风音频。
-- 选择预览分辨率和帧率，旋转或镜像画面，并保存截图。
-- 为支持的视频会话复制 OBS Browser Source URL。
-- 不需要视频时使用仅音频模式。
-- 界面支持英语、越南语、日语、韩语和简体中文。
+| 平台 | 文件 | 说明 |
+|---|---|---|
+| Android | `WiCam.apk` | Android 8.0 或更高版本。Stable 版本已签名。 |
+| Windows 10/11 | `WiCam.exe` | x64 桌面程序。 |
+| Debian / Ubuntu | `WiCam-1.6.6-Linux-amd64.deb` | 安装程序并添加桌面启动项。 |
+| Linux x86_64 | `WiCam-1.6.6-Linux-x86_64.tar.gz` | 便携版本。 |
+| macOS Apple Silicon | `.dmg` / `.zip` arm64 | ARM 原生版本。 |
+| macOS Intel | `.dmg` / `.zip` x86_64 | Intel 原生版本。 |
 
-## 下载
+公开工作流生成的 macOS 安装包默认没有代码签名和公证，除非另行配置签名凭据。Gatekeeper 可能要求在“隐私与安全性”中手动允许。Nightly 版本仅供测试。
 
-打开 [WiCam Releases](https://github.com/Hero-Entertainment114/WiCam/releases)。
+## 快速开始
 
-| 文件 | 用途 |
-|---|---|
-| `WiCam.exe` | Windows 桌面应用 |
-| `WiCam.apk` | 用于正常安装和更新的已签名 Android 应用 |
-| `WiCam-debug.apk` | 测试版本；签名不同的已安装应用可能无法直接覆盖更新 |
+1. 在 Android 手机和电脑上安装 WiCam。
+2. 将两台设备连接到同一个可信 Wi-Fi/LAN。使用 USB ADB 时，请开启 USB 调试。
+3. 在两台设备上启动 WiCam。
+4. 在电脑端点击 **Connect phone** 显示 QR，在 Android 端点击 **Scan QR** 扫描。
+5. 确认电脑名称并完成一次性验证。不要批准不认识的设备或证书。
+6. 选择摄像头、分辨率、FPS，以及可选的麦克风，然后开始传输。
 
-**Nightly** 是预览版本。日常使用时，请优先选择最新的正式版本标签。
+## 连接模式
 
-## 安装 WiCam
+- **Wi-Fi/LAN：** 推荐方式，不需要互联网或中继服务器。
+- **USB ADB：** 支持 ADB 的 Android 设备可使用此方式。
+- **Local WebRTC：** 仅限局域网的实验性视频传输。默认兼容模式仍为 MJPEG。
+- **Global Connect：** 本版本尚未提供跨网络 rendezvous/STUN/TURN 连接。
 
-### Android
+## 隐私与安全
 
-1. 将 `WiCam.apk` 下载到手机。
-2. 打开 APK，并根据 Android 提示允许从该来源安装应用。
-3. 打开 WiCam，并在使用相关功能时授予摄像头和麦克风权限。
-4. 首次配对时请保持 WiCam 处于打开状态。
+- 配对使用短时邀请、一次性 PIN、绑定 nonce 的验证以及 TLS 证书固定。
+- 已信任设备的身份信息保存在当前用户的本地配置目录中。已配对设备的证书发生变化时，需要用户明确批准。
+- 桌面端在空闲时自动搜索附近设备，每 15 秒刷新列表。发现设备不会自动批准或自动配对。
+- 会话期间监控证书、安装 ID 和响应状态。身份不匹配、连续 4 次健康检查失败，或连续 4 次响应耗时达到 2.5 秒时，会停止媒体并要求用户重新连接。
+- Android 会限制连续的无效令牌请求，并可显示安全通知。
+- WiCam 不会将视频或音频上传到 WiCam 云媒体存储服务。LAN 模式下媒体仅在本地网络传输；USB ADB 使用 USB 传输。
 
-WiCam 目前要求 Android 8.0（API 26）或更高版本。
+## 更新与构建
 
-### Windows
+Stable Release 附带包含单调递增 `version_code` 的 `build-info.json`。更新检查优先比较该代码，旧版本发布则回退到 SemVer 比较。构建需要 JDK 17、Android SDK 36、Gradle 8.13，以及桌面端推荐的 Python 3.12。推送到 `main` 或创建 `v1.6.6` 等版本标签后，GitHub Actions 会构建 Android、Windows、Linux 和 macOS 包。Stable 标签必须配置 Android 签名密钥。详细说明见 [CI 配置](CI-RELEASE.md)。
 
-1. 从 Releases 下载 `WiCam.exe`。
-2. 将文件保存到可以保留设置和已下载 USB 工具的文件夹中。
-3. 运行 `WiCam.exe`。
-4. 首次启动时，如果 Windows 询问是否允许 WiCam 在专用网络上通信，使用本地 Wi-Fi 设备发现时请选择允许。
+## 故障排除
 
-如需从源代码运行，请安装 Python 3.10 或更高版本，运行 `windows/install.bat`，然后运行 `windows/run.bat`。
+- 找不到手机：确认两台设备处于同一 LAN，检查防火墙，然后重新搜索。
+- QR 已过期：重新生成邀请。QR 只能使用一次。
+- 证书变化：先确认实际手机，再决定是否批准。
+- USB 未识别：安装 ADB 并在手机上授权 USB 调试。
+- WebRTC 无法连接：关闭 Local WebRTC，改用默认传输。
 
-## 将手机连接到 Windows
-
-### 通过 Wi-Fi 扫描二维码配对
-
-1. 将手机和电脑连接到同一个本地 Wi-Fi 网络。
-2. 在两台设备上启动 WiCam。在 Android 上开始摄像头推流，使手机可以被发现。
-3. 在 Windows WiCam 的**接收**页中选择**使用二维码连接**。
-4. 使用手机上的 WiCam 扫描桌面应用显示的二维码。
-5. 检查手机上显示的电脑名称，确认是自己的电脑后再批准。
-6. 将手机上显示的一次性验证码与 PC 当前显示的候选码进行比较。PC 最多依次显示四个候选码，每次只显示一个。只有两者完全一致时才选择**匹配**。每个候选码只显示一次。
-7. 如果所选连接方式要求 PIN，请输入手机上显示的六位 PIN。
-
-二维码邀请很快过期，而且只能使用一次。它包含连接信息，不包含长期私钥或媒体内容。
-
-### 使用 ADB 通过 USB 连接
-
-1. 在 Android 上启用**开发者选项**和**USB 调试**。
-2. 使用支持数据传输的 USB 线将手机连接到 Windows。
-3. 解锁手机，并在 USB 调试授权提示中允许这台电脑。
-4. 在 Windows WiCam 中选择 **USB · ADB**，选中手机，然后使用六位 PIN 连接。
-
-WiCam 只会为自身连接创建端口转发，不会启用网络 ADB，也不会在手机上安装应用。
-
-### 手动 Wi-Fi 配对
-
-如果无法扫描二维码，请从设备列表中选择手机，并输入 Android 应用中显示的六位 PIN。两台设备必须能够在同一局域网内互相访问。
-
-## 视频和音频控制
-
-- 在 Windows 接收页中选择预览分辨率和帧率。
-- 对较旧的手机或拥挤的 Wi-Fi 网络，建议先使用较低分辨率，确认预览稳定后再提高画质。
-- 启用**在此电脑播放手机麦克风**以接收手机音频。
-- 只需要麦克风音频时，可在 Android 上选择**仅音频**。此模式不会启动摄像头。
-- 使用 Windows 的发送页，将电脑摄像头和麦克风共享给另一台 WiCam 设备。
-
-实际可用的分辨率和 FPS 取决于手机摄像头、Android 编码器、Windows 电脑和网络状况。
-
-## OBS Studio
-
-对于支持的视频会话，可从 Windows WiCam 复制 **OBS Browser Source URL**，并粘贴到 OBS 的 Browser Source 中。OBS 使用本地来源时请保持 WiCam 运行。该 URL 仅供当前 Windows 电脑使用，请勿公开分享。
-
-仅音频会话不会提供视频 Browser Source。若要将手机麦克风音频传入 OBS，请在 Windows 中选择合适的播放设备或虚拟音频线，并在 OBS 中捕获该设备。
-
-## 安全和隐私
-
-- 配对使用短时有效的一次性 PIN，以及每个会话独立的可视验证步骤。
-- 二维码配对请求必须在手机上明确批准。
-- 支持的设备配对流程会固定 TLS 证书。
-- 可视验证是人工确认步骤，不能替代 TLS、PIN 或谨慎检查配对请求。
-- 不要批准自己未发起的配对请求。不要分享包含有效二维码、PIN 或会话 URL 的截图。
-- 当前版本的视频和音频通过本地连接传输。不同网络之间的 Global Connect 尚不可用。
-
-## 故障排查
-
-**Windows 找不到手机**
-
-- 确认两台设备连接到同一个 Wi-Fi，并且网络允许设备之间直接通信。
-- 在专用网络中允许 WiCam 通过 Windows Firewall。
-- USB 连接时，检查数据线、USB 调试和 RSA 授权状态。
-
-**二维码配对失败**
-
-- 创建新的二维码邀请，并在过期前扫描。
-- 检查两台设备上显示的电脑名称和验证码。
-- 将 Android 和 Windows 应用更新到兼容版本。
-
-**预览卡顿或冻结**
-
-- 降低分辨率或帧率。
-- 靠近 Wi-Fi 接入点，或改用 USB ADB。
-- 关闭其他正在使用手机摄像头的视频应用。
-- 检查手机是否过热或受到省电模式限制。
-
-**没有麦克风声音**
-
-- 在 Android 上授予麦克风权限。
-- 在 Windows WiCam 中选择可用的播放设备。
-- 在 OBS 中确认所选 Windows 音频设备已添加为音频来源。
-
-## 当前连接限制
-
-当前版本支持局域网 Wi-Fi 和 USB ADB。不同网络之间的互联网连接、公共中继，以及完整的 Local WebRTC Media Engine 尚未包含在稳定版中。USB Network 是否可用取决于手机和 USB 网络共享实现。
-
-## 语言
-
-- [English](../README.md)
-- [Tiếng Việt](README.vi.md)
-- [日本語](README.ja.md)
-- [한국어](README.ko.md)
-- [简体中文](README.zh.md)
-
----
-
-WiCam 按现状提供。请始终从官方 Releases 页面下载应用。
-
-## 实验性本地 WebRTC
-
-可在同一局域网内试用直接视频传输功能 Local WebRTC。在 Windows 上先运行 `windows/install.bat`，再使用 Python 3.11 或更高版本运行 `windows/install-webrtc.bat`，然后在视频质量设置中启用 **实验性本地 WebRTC（仅限局域网）**。此实验功能只传输视频，音频仍使用 WiCam 现有音频通道。若优先考虑稳定性，请关闭此选项并返回 MJPEG。
-
-目前尚不支持跨互联网连接和 TURN 中继。
+[English README](../README.md) · [OBS 设置](../OBS-SETUP.md) · [安全说明](SECURITY.md)

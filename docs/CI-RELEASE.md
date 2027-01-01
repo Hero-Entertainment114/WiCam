@@ -1,31 +1,68 @@
-# WiCam automated builds and releases
+# WiCam CI and release configuration
 
-This repository uses GitHub Actions to validate and package WiCam.
+## Single-source version metadata
 
-## What happens on push
+The repository root contains:
 
-- Every branch push runs Android build checks, desktop Python tests, and the Windows one-file EXE build.
-- A push to `main` or `master` publishes or updates the `nightly` prerelease with the Windows EXE and Android APK. If Android signing secrets are not configured, the Android artifact is a debug APK and is named `WiCam-debug.apk`.
-- Pull requests run validation and packaging checks but do not publish a Release.
-- A `vX.Y.Z` tag publishes a stable Release only when a signed Android release APK is produced and the tag matches `versionName` in `android/app/build.gradle.kts`.
+- `VERSION`: user-facing semantic version, currently `1.6.6`.
+- `VERSION_CODE`: monotonically increasing Android/update build number, currently `197`.
 
-## Android release signing
+Android Gradle and the Windows desktop updater read these files. Do not edit the version in only one platform. Increase `VERSION_CODE` for every stable release, even when the semantic version name is reset or lowered. GitHub Actions checks the new value against the latest stable release's `build-info.json`.
 
-Create a signing keystore locally and store it securely. Do not commit the keystore or its passwords. Configure these repository Actions secrets:
+## Stable Android signing
 
-- `KEYSTORE_BASE64`: Base64-encoded keystore file.
-- `KEYSTORE_PASSWORD`: keystore password.
-- `KEY_ALIAS`: key alias.
-- `KEY_PASSWORD`: key password.
+Configure these repository Actions secrets:
 
-The keystore must be the same one used for any existing public Android release. Changing the signing key prevents Android from installing the new APK as an update over an app signed with the previous key.
+| Secret | Description |
+|---|---|
+| `KEYSTORE_BASE64` | Base64-encoded Android keystore file. |
+| `KEYSTORE_PASSWORD` | Keystore password. |
+| `KEY_ALIAS` | Signing key alias. |
+| `KEY_PASSWORD` | Signing key password. |
 
-## Publishing a stable version
+Stable tag builds fail when the signing key is not configured. They never silently fall back to Nightly. Pushes to `main`/`master` can produce a debug APK for testing when no key is available; that artifact is published only to the rolling `nightly` prerelease. Do not distribute a debug-signed APK as a stable update because Android will reject an update signed with a different key.
 
-1. Update `versionName` and increment `versionCode` in `android/app/build.gradle.kts`.
-2. Commit and push the change to `main`.
-3. Wait for the complete GitHub Actions workflow to pass.
-4. Create and push the matching tag, for example `v1.6.5` when `versionName` is `1.6.5`.
-5. The tag workflow builds the Android APK and Windows EXE, then attaches both packages and SHA-256 checksums to the GitHub Release.
+## Release behavior
 
-A stable release is not published if the Android APK is unsigned, if the tag does not match the Gradle version, or if any required build/test job fails.
+| Git event | Result |
+|---|---|
+| Pull request | Desktop tests and build validation; no Release. |
+| Push to a feature branch | CI and packaging artifacts; no public Release. |
+| Push to `main` or `master` | Update the rolling `nightly` prerelease, replacing same-named assets. |
+| Push a tag such as `v1.6.6` | Publish/update the stable release with that exact tag, only after all builds and tests pass. |
+| Manual run on `main`/`master` | Build and update Nightly. |
+
+Stable tags must equal `v` plus the root `VERSION`. The pipeline also verifies that `VERSION_CODE` is greater than the previous stable release's build code, except when rebuilding the same existing tag.
+
+## Desktop targets
+
+GitHub Actions builds platform-native packages on native runners:
+
+- Windows x64: `WiCam.exe`.
+- Debian/Ubuntu x64: `.deb` installer and `.tar.gz` portable archive.
+- macOS arm64: `.dmg` and `.zip`.
+- macOS Intel x86_64: `.dmg` and `.zip`.
+
+The macOS public build is not code-signed or notarized by default. To distribute macOS builds broadly, add a separate Developer ID signing and notarization workflow with protected credentials. The Linux `.deb` targets amd64; the portable archive is also x86_64.
+
+The workflow uses the current GitHub-hosted macOS 26 runner labels: `macos-26` for arm64 and `macos-26-intel` for Intel. GitHub has announced that macOS 15 images begin deprecation on August 2, 2027 and are scheduled for retirement on November 29, 2027, so the workflow avoids those older labels.
+
+## Release assets
+
+A release includes the platform installer files, the matching Android APK, `build-info.json`, per-platform checksums, and combined `SHA256SUMS.txt`. `build-info.json` is consumed by both Android and desktop updaters:
+
+```json
+{
+  "version": "1.6.6",
+  "version_code": 197,
+  "commit": "<commit-sha>",
+  "built_at": "<UTC timestamp>",
+  "channel": "tag"
+}
+```
+
+Update checkers compare `version_code` first. Semantic version comparison is only a compatibility fallback for older releases without build metadata.
+
+## Permissions
+
+The workflow needs `contents: write` only in the release job. Build and test jobs use read-only repository permissions. The release job uses the workflow's `GITHUB_TOKEN` to upload/update assets. No personal access token is required.

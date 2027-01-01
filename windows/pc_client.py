@@ -32,10 +32,13 @@ from mjpeg_reader import MjpegStreamReader
 from connection_utils import make_pair_url, normalize_pairing_code, parse_pair_response
 from security_challenge import build_session_challenge
 from connect_core import create_desktop_identity, create_invite, fingerprint_hex, make_qr_image
+from device_trust import DeviceTrustStore
+from security_monitor import PeerSecurityMonitor
 from adb_transport import AdbError, AdbManager, ForwardHandle, download_platform_tools
 from i18n import LANGUAGES, translate
 from webrtc_receiver import AIORTC_AVAILABLE, LocalWebRtcReceiver
 from update_checker import check_latest, CURRENT_VERSION, RELEASES_URL
+from version_info import CURRENT_VERSION_CODE
 
 try:
     import sounddevice as sd
@@ -54,31 +57,37 @@ class WiCamClient:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"WiCam Receiver {CURRENT_VERSION} · {platform.system()}")
-        self.root.geometry("1320x820")
-        self.root.minsize(1000, 650)
+        screen_w = max(800, self.root.winfo_screenwidth())
+        screen_h = max(600, self.root.winfo_screenheight())
+        initial_w = min(1480, max(900, screen_w - 56))
+        initial_h = min(940, max(660, screen_h - 92))
+        self.root.geometry(f"{initial_w}x{initial_h}")
+        self.root.minsize(min(920, initial_w), min(640, initial_h))
         self.root.configure(bg=BG)
+        self.ui_font = "Segoe UI" if platform.system() == "Windows" else ("Helvetica Neue" if platform.system() == "Darwin" else "DejaVu Sans")
+        self.mono_font = "Cascadia Code" if platform.system() == "Windows" else ("SF Mono" if platform.system() == "Darwin" else "DejaVu Sans Mono")
         self.style = ttk.Style(self.root)
         try:
             self.style.theme_use("clam")
         except tk.TclError:
             pass
         st = self.style
-        st.configure(".", background=CARD, foreground=TEXT, font=("Segoe UI", 10),
+        st.configure(".", background=CARD, foreground=TEXT, font=(self.ui_font, 10),
                      bordercolor=FIELD, lightcolor=FIELD, darkcolor=FIELD, troughcolor=BG)
-        st.configure("Vertical.TScrollbar", background=FIELD, arrowcolor=MUTED)
-        st.configure("TButton", background=FIELD, padding=(12, 9), borderwidth=0, focuscolor=ACCENT)
+        st.configure("Vertical.TScrollbar", background=FIELD, arrowcolor=MUTED, width=12)
+        st.configure("TButton", background=FIELD, padding=(18, 13), borderwidth=0, focuscolor=ACCENT, font=(self.ui_font, 11))
         st.map("TButton", background=[("disabled", CARD), ("active", "#2e3b4d")], foreground=[("disabled", "#5d6b7e")])
         st.configure("Accent.TButton", background=ON, foreground=TEXT,
-                     padding=(14, 10), font=("Segoe UI", 10, "bold"))
+                     padding=(20, 14), font=(self.ui_font, 11, "bold"))
         st.map("Accent.TButton", background=[("disabled", CARD), ("active", "#278a71")])
         st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(8, 5, 8, 0))
         st.configure("TNotebook.Tab", background=CARD, foreground=MUTED,
-                     padding=(26, 10), font=("Segoe UI", 10, "bold"), borderwidth=0)
+                     padding=(26, 14), font=(self.ui_font, 11, "bold"), borderwidth=0)
         st.map("TNotebook.Tab", background=[("selected", ON), ("active", FIELD)],
                foreground=[("selected", TEXT), ("active", TEXT)])
-        st.configure("TCombobox", fieldbackground=FIELD, background=FIELD, arrowcolor=TEXT, padding=5)
+        st.configure("TCombobox", fieldbackground=FIELD, background=FIELD, arrowcolor=TEXT, padding=10, font=(self.ui_font, 11))
         st.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", TEXT)])
-        st.configure("TEntry", fieldbackground=FIELD, insertcolor=TEXT, padding=6)
+        st.configure("TEntry", fieldbackground=FIELD, insertcolor=TEXT, padding=10, font=(self.ui_font, 12))
         st.map("TCheckbutton", background=[("active", CARD)])
         for option, value in (("background", FIELD), ("foreground", TEXT), ("selectBackground", ON)):
             self.root.option_add(f"*TCombobox*Listbox.{option}", value)
@@ -117,6 +126,8 @@ class WiCamClient:
         self.stream_reader: Optional[MjpegStreamReader] = None
         self.stream_reader_lock = threading.Lock()
         self.webrtc_receiver: Optional[LocalWebRtcReceiver] = None
+        self.peer_security_monitor: Optional[PeerSecurityMonitor] = None
+        self.device_trust_store = DeviceTrustStore()
         self.adb_manager = AdbManager()
         self.active_adb_forward: Optional[ForwardHandle] = None
         self.closing = threading.Event()
@@ -145,6 +156,7 @@ class WiCamClient:
             self.relay_server = make_server(self.relay, port=0, host="127.0.0.1")
         threading.Thread(target=self.relay_server.serve_forever, daemon=True).start()
         self.root.after(400, self.discover_devices)
+        self.root.after(15000, self._auto_discover_devices)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(33, self._poll_queues)
 
@@ -179,17 +191,22 @@ class WiCamClient:
 
         def heading(parent: tk.Widget, key: str, **kwargs: Any) -> tk.Label:
             return tk.Label(parent, text=self.t(key), bg=CARD, fg=ACCENT,
-                            font=("Segoe UI", 9, "bold"), anchor="w", **kwargs)
+                            font=(self.ui_font, 10, "bold"), anchor="w", **kwargs)
 
         def label(parent: tk.Widget, text: str = "", color: str = MUTED, size: int = 9,
                   bold: bool = False, **kwargs: Any) -> tk.Label:
-            font = ("Segoe UI", size, "bold") if bold else ("Segoe UI", size)
+            readable_size = max(10, size)
+            font = (self.ui_font, readable_size, "bold") if bold else (self.ui_font, readable_size)
             return tk.Label(parent, text=text, fg=color, bg=CARD, font=font,
                             justify="left", anchor="w", **kwargs)
 
         self.root.title(f"WiCam Studio {CURRENT_VERSION}")
-        self.root.geometry("1280x800")
-        self.root.minsize(920, 620)
+        screen_w = max(800, self.root.winfo_screenwidth())
+        screen_h = max(600, self.root.winfo_screenheight())
+        width = min(1480, max(900, screen_w - 56))
+        height = min(940, max(660, screen_h - 92))
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min(920, width), min(640, height))
         self.root.configure(bg=BG)
 
         header = tk.Frame(self.root, bg=BG, padx=22, pady=15)
@@ -197,14 +214,14 @@ class WiCamClient:
         brand = tk.Frame(header, bg=BG)
         brand.pack(side="left", fill="y")
         tk.Label(brand, text="WiCam", bg=BG, fg=TEXT,
-                 font=("Segoe UI", 25, "bold")).pack(anchor="w")
+                 font=(self.ui_font, 28, "bold")).pack(anchor="w")
         tk.Label(brand, text=self.t("subtitle"), bg=BG, fg=MUTED,
-                 font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(1, 0))
+                 font=(self.ui_font, 9, "bold")).pack(anchor="w", pady=(1, 0))
 
         actions = tk.Frame(header, bg=BG)
         actions.pack(side="right")
         tk.Label(actions, textvariable=self.connection_state_var, bg=CARD, fg=ACCENT,
-                 font=("Segoe UI", 9, "bold"), padx=14, pady=9,
+                 font=(self.ui_font, 10, "bold"), padx=14, pady=9,
                  highlightthickness=1, highlightbackground=FIELD).pack(side="left", padx=(0, 9))
         language_values = list(LANGUAGES.values())
         self.language_display_var = tk.StringVar(value=LANGUAGES.get(self.language_var.get(), "English"))
@@ -218,7 +235,7 @@ class WiCamClient:
                           highlightthickness=1, highlightbackground=FIELD)
         footer.pack(side="bottom", fill="x")
         tk.Label(footer, textvariable=self.status_var, bg=CARD, fg=TEXT,
-                 font=("Segoe UI", 9), anchor="w").pack(fill="x")
+                 font=(self.ui_font, 10), anchor="w").pack(fill="x")
 
         tabs = ttk.Notebook(self.root)
         tabs.pack(fill="both", expand=True, padx=18, pady=(0, 12))
@@ -230,10 +247,11 @@ class WiCamClient:
         tabs.add(self.send_panel, text=self.t("send"))
 
         # A flexible two-column studio layout replaces the old narrow fixed sidebar.
-        content.grid_columnconfigure(0, weight=0, minsize=350)
-        content.grid_columnconfigure(1, weight=1, minsize=500)
+        sidebar_width = max(320, min(400, int(self.root.winfo_screenwidth() * 0.27)))
+        content.grid_columnconfigure(0, weight=0, minsize=sidebar_width)
+        content.grid_columnconfigure(1, weight=1, minsize=460)
         content.grid_rowconfigure(0, weight=1)
-        side_shell = tk.Frame(content, bg=BG, width=370)
+        side_shell = tk.Frame(content, bg=BG, width=sidebar_width)
         side_shell.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         side_shell.grid_propagate(False)
         side_canvas = tk.Canvas(side_shell, bg=BG, highlightthickness=0, borderwidth=0)
@@ -281,7 +299,7 @@ class WiCamClient:
         heading(pair_card, "manual_pair").pack(fill="x", pady=(0, 9))
         label(pair_card, self.t("pin_hint"), TEXT, 9, True).pack(fill="x", pady=(0, 6))
         self.pairing_entry = ttk.Entry(pair_card, textvariable=self.pairing_code_var,
-                                       font=("Consolas", 20, "bold"), justify="center")
+                                       font=(self.mono_font, 20, "bold"), justify="center")
         self.pairing_entry.pack(fill="x")
         self.pairing_entry.bind("<Return>", lambda _event: self.connect())
         label(pair_card, textvariable=self.pair_status_var, wraplength=320).pack(fill="x", pady=(8, 6))
@@ -351,14 +369,14 @@ class WiCamClient:
         stage = tk.Frame(stage_shell, bg="#080d13", padx=12, pady=12)
         stage.pack(fill="both", expand=True)
         self.preview_label = tk.Label(stage, text=self.t("no_signal").upper(), bg="#080d13", fg=MUTED,
-                                      font=("Segoe UI", 18, "bold"))
+                                      font=(self.ui_font, 20, "bold"))
         self.preview_label.pack(fill="both", expand=True)
         self.preview_label.pack_propagate(False)
 
         metrics = card(right, padx=14, pady=11)
         metrics.pack(fill="x", pady=(10, 0))
         tk.Label(metrics, textvariable=self.metrics_var, bg=CARD, fg=ACCENT,
-                 font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
+                 font=(self.ui_font, 10, "bold"), anchor="w").pack(fill="x")
 
         self.root.bind("<F11>", lambda _event: self.toggle_fullscreen())
         self.root.bind("<Escape>", lambda _event: self.root.attributes("-fullscreen", False))
@@ -398,14 +416,14 @@ class WiCamClient:
         outer = tk.Frame(dialog, bg=CARD, padx=24, pady=22)
         outer.pack(fill="both", expand=True, padx=1, pady=1)
         tk.Label(outer, text=self.t("challenge_title").upper(), bg=CARD, fg=ACCENT,
-                 font=("Segoe UI", 14, "bold")).pack(anchor="w")
+                 font=(self.ui_font, 15, "bold")).pack(anchor="w")
         tk.Label(outer, text=self.t("challenge_body"), bg=CARD, fg=MUTED,
-                 justify="left", wraplength=420, font=("Segoe UI", 10)).pack(fill="x", pady=(8, 16))
+                 justify="left", wraplength=420, font=(self.ui_font, 10)).pack(fill="x", pady=(8, 16))
         step_label = tk.Label(outer, text=step.get(), bg=CARD, fg=MUTED,
-                              font=("Segoe UI", 9, "bold"))
+                              font=(self.ui_font, 10, "bold"))
         step_label.pack(anchor="w")
         code_label = tk.Label(outer, text=candidate.get(), bg=FIELD, fg=TEXT,
-                              font=("Consolas", 25, "bold"), padx=28, pady=18)
+                              font=(self.mono_font, 25, "bold"), padx=28, pady=18)
         code_label.pack(fill="x", pady=(8, 18))
         ttk.Button(outer, text=self.t("challenge_match"), style="Accent.TButton",
                    command=lambda: finish(current["index"])).pack(fill="x", pady=(0, 7))
@@ -538,27 +556,35 @@ class WiCamClient:
                 self.messages.put(("update_error", str(exc)))
         threading.Thread(target=worker, daemon=True).start()
 
-    def discover_devices(self) -> None:
+    def _auto_discover_devices(self) -> None:
+        if self.closing.is_set():
+            return
+        if not self.running and not self.connecting:
+            self.discover_devices(quiet=True)
+        self.root.after(15000, self._auto_discover_devices)
+
+    def discover_devices(self, *, quiet: bool = False) -> None:
         if getattr(self, "_discovering", False):
             return
         self._discovering = True
         mode = self._transport_id()
-        self.device_var.set(self.t("discover_scanning"))
-        self.device_combo.configure(values=[self.t("discover_scanning")])
-        def run(selected: str) -> None:
+        if not quiet:
+            self.device_var.set(self.t("discover_scanning"))
+            self.device_combo.configure(values=[self.t("discover_scanning")])
+        def run(selected: str, is_quiet: bool) -> None:
             try:
-                self._discover_worker(selected)
+                self._discover_worker(selected, quiet=is_quiet)
             except Exception as error:
-                self.messages.put(("devices", {"items": {}, "mode": selected, "problems": [str(error)]}))
+                self.messages.put(("devices", {"items": {}, "mode": selected, "problems": [str(error)], "quiet": is_quiet}))
             finally:
                 self._discovering = False
 
         threading.Thread(
-            target=run, args=(mode,), daemon=True,
+            target=run, args=(mode, quiet), daemon=True,
             name="WiCam-device-discovery",
         ).start()
 
-    def _discover_worker(self, mode: str) -> None:
+    def _discover_worker(self, mode: str, *, quiet: bool = False) -> None:
         found: dict[str, dict[str, Any]] = {}
         problems: list[str] = []
         pending_usb: list[tuple[str, dict[str, Any]]] = []
@@ -631,7 +657,7 @@ class WiCamClient:
 
         for label, item in pending_usb:
             found[label] = item
-        self.messages.put(("devices", {"items": found, "mode": mode, "problems": problems}))
+        self.messages.put(("devices", {"items": found, "mode": mode, "problems": problems, "quiet": quiet}))
 
     def _on_device_selected(self, _event: object = None) -> None:
         device = self.discovered.get(self.device_var.get())
@@ -694,17 +720,17 @@ class WiCamClient:
         dialog.transient(self.root)
         dialog.grab_set()
         tk.Label(dialog, text=self.t("qr_title").upper(), bg=BG, fg=ACCENT,
-                 font=("Segoe UI", 13, "bold")).pack(padx=20, pady=(18, 6))
+                 font=(self.ui_font, 14, "bold")).pack(padx=20, pady=(18, 6))
         tk.Label(dialog, text=self.t("qr_window_instruction", device=device.get('name') or host),
                  bg=BG, fg=TEXT, justify="center", wraplength=340,
-                 font=("Segoe UI", 10)).pack(padx=18, pady=(0, 10))
+                 font=(self.ui_font, 10)).pack(padx=18, pady=(0, 10))
         qr_image = qr_image.resize((294, 294), Image.Resampling.NEAREST)
         self.qr_photo = ImageTk.PhotoImage(qr_image)
         tk.Label(dialog, image=self.qr_photo, bg="white", padx=8, pady=8).pack(padx=18, pady=4)
         state = tk.StringVar(value=self.t("qr_wait_status"))
         self.qr_status_var = state
         tk.Label(dialog, textvariable=state, bg=BG, fg=MUTED,
-                 font=("Segoe UI", 9)).pack(padx=18, pady=8)
+                 font=(self.ui_font, 10)).pack(padx=18, pady=8)
         ttk.Button(dialog, text=self.t("qr_cancel"), command=lambda: self._cancel_qr_pairing(dialog)).pack(fill="x", padx=18, pady=(0, 18))
         self.qr_dialog = dialog
         self.qr_cancel_event = threading.Event()
@@ -858,6 +884,10 @@ class WiCamClient:
         qr_cancel_event: Optional[threading.Event] = None
     ) -> None:
         forward_handle: Optional[ForwardHandle] = None
+        trust_decision = None
+        trust_replace = False
+        health: Optional[dict[str, Any]] = None
+        certificate = b""
         try:
             if device.get("transport") == "usb":
                 serial = str(device.get("serial") or "")
@@ -881,7 +911,7 @@ class WiCamClient:
             health_url = base_url.rstrip("/") + "/health"
             health_request = urllib.request.Request(
                 health_url,
-                headers={"User-Agent": "WiCam-Windows/1.6.4", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.6.6", "Cache-Control": "no-store"},
             )
             health: Optional[dict[str, Any]] = None
             health_last_error = "chưa có phản hồi"
@@ -909,6 +939,32 @@ class WiCamClient:
                     f"Không thấy máy chủ WiCam sẵn sàng sau 8 giây ({health_last_error}). "
                     "Giữ WiCam Android đang phát rồi thử lại."
                 )
+            actual_fingerprint = fingerprint_hex(certificate)
+            reported_fingerprint = str(health.get("tls_fingerprint") or actual_fingerprint).lower()
+            if reported_fingerprint != actual_fingerprint:
+                raise RuntimeError("Danh tính TLS do điện thoại báo về không khớp chứng chỉ đã ghim. WiCam đã từ chối kết nối.")
+            installation_id = str(health.get("installation_id") or actual_fingerprint).lower()
+            peer_address = urllib.parse.urlsplit(base_url).hostname or ""
+            trust_decision = self.device_trust_store.inspect(
+                installation_id, actual_fingerprint,
+                str(device.get("name") or health.get("device") or "WiCam Android"), peer_address,
+            )
+            if trust_decision.state == "identity_changed":
+                answer: queue.Queue[bool] = queue.Queue(maxsize=1)
+                self.messages.put(("security_reapproval", {
+                    "device": trust_decision.display_name,
+                    "old_fingerprint": trust_decision.previous_fingerprint,
+                    "new_fingerprint": trust_decision.fingerprint,
+                    "answer": answer,
+                }))
+                deadline = time.monotonic() + 45.0
+                while answer.empty() and time.monotonic() < deadline and not self.closing.is_set():
+                    self.closing.wait(0.1)
+                if self.closing.is_set() or answer.empty() or not answer.get():
+                    raise RuntimeError("WiCam blocked the connection because a previously trusted device changed its security identity.")
+                trust_replace = True
+            elif trust_decision.address_changed:
+                self.messages.put(("security_notice", f"The trusted phone is now reachable at {peer_address}. Its cryptographic identity still matches."))
             preflight_media_mode = str(health.get("media_mode") or "video_audio")
             if preflight_media_mode == "audio_only" and audio_device is None:
                 raise RuntimeError(
@@ -920,7 +976,7 @@ class WiCamClient:
                 approval_url = base_url.rstrip("/") + "/qr/status?" + urllib.parse.urlencode({"ticket": qr_ticket})
                 approval_request = urllib.request.Request(
                     approval_url,
-                    headers={"User-Agent": "WiCam-Windows/1.6.4", "Cache-Control": "no-store"},
+                    headers={"User-Agent": "WiCam-Windows/1.6.6", "Cache-Control": "no-store"},
                 )
                 approval_deadline = time.monotonic() + 120.0
                 approved = False
@@ -976,12 +1032,17 @@ class WiCamClient:
 
             request = urllib.request.Request(
                 pair_url,
-                headers={"User-Agent": "WiCam-Windows/1.6.4", "Cache-Control": "no-store"},
+                headers={"User-Agent": "WiCam-Windows/1.6.6", "Cache-Control": "no-store"},
             )
             with net.open(request, timeout=6) as response:
                 payload = json.loads(response.read(8192).decode("utf-8"))
             endpoints = parse_pair_response(payload, base_url)
             media_mode = endpoints.get("media_mode", "video_audio")
+            if trust_decision is not None:
+                self.device_trust_store.trust(
+                    trust_decision, replace_identity=trust_replace,
+                    transport="usb-adb" if device.get("transport") == "usb" else "wifi",
+                )
             if media_mode == "audio_only" and audio_device is None:
                 raise RuntimeError(self.t("audio_output_unavailable"))
             with self.lifecycle_lock:
@@ -997,6 +1058,12 @@ class WiCamClient:
                     "media_mode": media_mode,
                     "adb_forward": forward_handle,
                     "transport_label": transport_label,
+                    "security_profile": {
+                        "base_url": base_url,
+                        "device_id": (trust_decision.device_id if trust_decision is not None else actual_fingerprint),
+                        "fingerprint": actual_fingerprint,
+                        "address": urllib.parse.urlsplit(base_url).hostname or "",
+                    },
                 }))
                 # Ownership transfers to the UI/client until disconnect or app exit.
                 forward_handle = None
@@ -1034,7 +1101,8 @@ class WiCamClient:
     def _start_streams(
         self, video_url: str, audio_url: str, browser_url: str,
         width: int, height: int, preview_fps: int, audio_device: Optional[int],
-        connection_label: str = "Wi-Fi", media_mode: str = "video_audio"
+        connection_label: str = "Wi-Fi", media_mode: str = "video_audio",
+        security_profile: Optional[dict[str, Any]] = None,
     ) -> None:
         audio_only = media_mode == "audio_only"
         self.url_var.set(video_url)
@@ -1083,6 +1151,19 @@ class WiCamClient:
             parts = urllib.parse.urlsplit(audio_url)
             self.preview_label.configure(image="", text=self.t("preview_audio_only"), fg=ACCENT)
         self.peer = (f"https://{parts.netloc}", urllib.parse.parse_qs(parts.query)["token"][0])
+        if self.peer_security_monitor is not None:
+            self.peer_security_monitor.stop()
+            self.peer_security_monitor = None
+        if security_profile:
+            self.peer_security_monitor = PeerSecurityMonitor(
+                base_url=str(security_profile.get("base_url") or f"https://{parts.netloc}"),
+                expected_device_id=str(security_profile.get("device_id") or ""),
+                expected_fingerprint=str(security_profile.get("fingerprint") or ""),
+                session_token=self.peer[1],
+                on_incident=lambda incident: self.messages.put(("security_incident", incident)),
+                interval=6.0,
+            )
+            self.peer_security_monitor.start()
         if self.active_adb_forward is not None:
             self.usb_serial = self.active_adb_forward.serial
         threading.Thread(target=self._session_worker, args=(*self.peer, video_stop_event), daemon=True).start()
@@ -1154,6 +1235,9 @@ class WiCamClient:
     def disconnect(self) -> None:
         self.stop_event.set()
         self.audio_stop_event.set()
+        if self.peer_security_monitor is not None:
+            self.peer_security_monitor.stop()
+            self.peer_security_monitor = None
         if self.webrtc_receiver is not None:
             self.webrtc_receiver.stop()
             self.webrtc_receiver = None
@@ -1282,7 +1366,7 @@ class WiCamClient:
         while not stop_event.is_set():
             response = None
             try:
-                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.6.4"})
+                request = urllib.request.Request(url, headers={"User-Agent": "WiCam-Windows/1.6.6"})
                 response = net.open(request, timeout=3)
                 with self.audio_response_lock:
                     self.audio_response = response
@@ -1419,6 +1503,36 @@ class WiCamClient:
                         self.become_sender()
                 elif kind == "security_challenge":
                     self._show_session_challenge(message)
+                elif kind == "security_reapproval":
+                    answer = message["answer"]
+                    accepted = messagebox.askyesno(
+                        self.t("security_reapproval_title"),
+                        self.t(
+                            "security_reapproval_message",
+                            device=message["device"],
+                            old_fingerprint=message["old_fingerprint"][:24] + "…",
+                            new_fingerprint=message["new_fingerprint"][:24] + "…",
+                        ),
+                        icon="warning",
+                    )
+                    try:
+                        answer.put_nowait(accepted)
+                    except queue.Full:
+                        pass
+                elif kind == "security_notice":
+                    self.status_var.set(str(message))
+                elif kind == "security_incident":
+                    incident = message if isinstance(message, dict) else {"message": str(message)}
+                    if self.peer_security_monitor is not None:
+                        self.peer_security_monitor.stop()
+                        self.peer_security_monitor = None
+                    self.disconnect()
+                    messagebox.showwarning(
+                        self.t("security_stream_paused_title"),
+                        self.t("security_stream_paused_message", detail=str(
+                            incident.get("message") or "The paired device changed unexpectedly."
+                        )) + "\n\n" + self.t("security_stream_paused_footer"),
+                    )
                 elif kind == "qr_wait":
                     self.pair_status_var.set(str(message))
                     if self.qr_status_var is not None:
@@ -1451,7 +1565,8 @@ class WiCamClient:
                         data["video_url"], data["audio_url"], data["browser_url"],
                         int(data["width"]), int(data["height"]), int(data["preview_fps"]),
                         data["audio_device"], str(data.get("transport_label") or "Wi-Fi"),
-                        str(data.get("media_mode") or "video_audio")
+                        str(data.get("media_mode") or "video_audio"),
+                        data.get("security_profile"),
                     )
                     self.pair_status_var.set(self.t("pair_status_done", device=data["device"], transport=data.get("transport_label", "Wi-Fi")))
                 elif kind == "pair_error":
@@ -1479,30 +1594,51 @@ class WiCamClient:
                     if self.running or self.connecting:
                         continue  # a late discovery result must not disturb a live session
                     result = message
+                    quiet = bool(result.get("quiet"))
+                    previous_label = self.device_var.get()
+                    previous_device = self.selected_device
+                    previous_id = str((previous_device or {}).get("device_id") or (previous_device or {}).get("installation_id") or "")
+                    previous_serial = str((previous_device or {}).get("serial") or "")
                     self.discovered = result["items"]
                     names = list(self.discovered)
-                    self.device_combo.configure(values=names)
-                    if names:
-                        self.device_var.set(names[0])
+                    self.device_combo.configure(values=names or [self.t("device_none")])
+                    selected = previous_label if previous_label in self.discovered else None
+                    if selected is None and previous_id:
+                        selected = next((name for name, item in self.discovered.items()
+                                         if str(item.get("device_id") or item.get("installation_id") or "") == previous_id), None)
+                    if selected is None and previous_serial:
+                        selected = next((name for name, item in self.discovered.items()
+                                         if str(item.get("serial") or "") == previous_serial), None)
+                    if selected is None and not previous_device and names:
+                        selected = names[0]
+                    if selected is not None:
+                        self.device_var.set(selected)
                         self._on_device_selected()
+                    elif previous_device is not None:
+                        self.selected_device = None
+                        self.device_var.set(self.t("device_none"))
+                        if not quiet:
+                            self.status_var.set(self.t("device_not_found"))
+                    else:
+                        self.device_var.set(self.t("device_none"))
+                    if not quiet:
                         usb_count = sum(1 for item in self.discovered.values() if item.get("transport") == "usb" and item.get("state") == "device")
                         usb_waiting = sum(1 for item in self.discovered.values() if item.get("transport") == "usb" and item.get("state") != "device")
                         wifi_count = sum(1 for item in self.discovered.values() if item.get("transport") == "wifi")
                         status = self.t("devices_found", total=len(names), usb_ready=usb_count, usb_waiting=usb_waiting, wifi=wifi_count)
                         if result.get("problems") and usb_count == 0 and wifi_count:
                             status += " " + self.t("usb_not_ready_note")
-                        self.status_var.set(status)
-                    else:
-                        self.device_var.set(self.t("device_none"))
-                        self.device_combo.configure(values=[self.t("device_none")])
-                        extra = " | ".join(result.get("problems", []))
-                        if result.get("mode") == "usb":
-                            base_message = self.t("usb_not_found")
-                        elif result.get("mode") == "wifi":
-                            base_message = self.t("wifi_not_found")
-                        else:
-                            base_message = self.t("device_not_found")
-                        self.status_var.set(base_message + (" · " + extra if extra else ""))
+                        if names:
+                            self.status_var.set(status)
+                        elif not previous_device:
+                            extra = " | ".join(result.get("problems", []))
+                            if result.get("mode") == "usb":
+                                base_message = self.t("usb_not_found")
+                            elif result.get("mode") == "wifi":
+                                base_message = self.t("wifi_not_found")
+                            else:
+                                base_message = self.t("device_not_found")
+                            self.status_var.set(base_message + (" · " + extra if extra else ""))
                 elif kind == "stopped":
                     self.connection_state_var.set(self.t("state_ready"))
                     self.adb_manager.release_forward(self.active_adb_forward)
@@ -1548,6 +1684,9 @@ class WiCamClient:
             self.closing.set()
             self.stop_event.set()
             self.audio_stop_event.set()
+            if self.peer_security_monitor is not None:
+                self.peer_security_monitor.stop()
+                self.peer_security_monitor = None
             if self.webrtc_receiver is not None:
                 self.webrtc_receiver.stop()
                 self.webrtc_receiver = None
@@ -1563,7 +1702,11 @@ def main() -> None:
     if platform.system() == "Windows":
         try:
             import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp text on scaled displays
+            # Per-monitor v2 avoids blurry Tk widgets when moving between displays.
+            try:
+                ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+            except (AttributeError, OSError):
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except (AttributeError, OSError):
             pass
     root = tk.Tk()

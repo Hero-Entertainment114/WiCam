@@ -1,149 +1,105 @@
-# WiCam
+# WiCam 1.6.6
 
-**Turn an Android phone into a webcam for your Windows PC.** WiCam can also send a computer's camera to another WiCam device.
+**Use an Android phone as a webcam and microphone for your computer.** WiCam provides QR-based pairing, local network discovery, USB ADB transport, a desktop preview, and audio/video controls.
 
-[Download the latest version](https://github.com/Hero-Entertainment114/WiCam/releases/latest) · [Report a problem](https://github.com/Hero-Entertainment114/WiCam/issues)
-
-## What WiCam can do
-
-- Use an Android phone camera as a live video source on a Windows computer.
-- Connect over the same Wi-Fi network or through a USB cable with Android USB debugging and ADB.
-- Pair devices by scanning a QR code, or use the PIN pairing flow.
-- Send the computer's camera and microphone to another WiCam device.
-- Receive the phone microphone on the computer.
-- Choose a preview resolution and frame rate, rotate or mirror the image, and save snapshots.
-- Copy a local OBS Browser Source URL for supported video sessions.
-- Use Audio Only mode when video is not needed.
-- Select English, Vietnamese, Japanese, Korean, or Simplified Chinese in the interface.
-- Try the experimental Local WebRTC video path on the same Wi-Fi network (optional desktop component).
+> Version: `1.6.6` · Android `versionCode`: `197` · Release channel: stable when published from a signed `v1.6.6` tag.
 
 ## Downloads
 
-Open the [WiCam Releases page](https://github.com/Hero-Entertainment114/WiCam/releases).
+Get installers from [GitHub Releases](https://github.com/Hero-Entertainment114/WiCam/releases).
 
-| File | Purpose |
-|---|---|
-| `WiCam.exe` | Windows desktop application |
-| `WiCam.apk` | Android application signed for normal installation and updates |
-| `WiCam-debug.apk` | Debug build for testing; it may not install over a differently signed version |
+| Platform | Package | Notes |
+|---|---|---|
+| Android | `WiCam.apk` | Android 8.0 or newer. Stable releases are signed. |
+| Windows 10/11 | `WiCam.exe` | x64 desktop receiver. |
+| Debian / Ubuntu Linux | `WiCam-1.6.6-Linux-amd64.deb` | Installs a desktop launcher and app under `/opt/wicam`. |
+| Other x86_64 Linux | `WiCam-1.6.6-Linux-x86_64.tar.gz` | Portable PyInstaller build. |
+| macOS Apple Silicon | `WiCam-1.6.6-macOS-arm64.dmg` and `.zip` | Native arm64 build. |
+| macOS Intel | `WiCam-1.6.6-macOS-x86_64.dmg` and `.zip` | Native x86_64 build. |
 
-A release named **Nightly** is a preview build. Use the latest versioned release for everyday use when one is available.
+macOS packages built by the public workflow are not code-signed or notarized unless signing credentials are configured. Gatekeeper may require you to approve the app in macOS Privacy & Security. Do not install packages from unofficial mirrors.
 
-## Install WiCam
+Nightly releases are marked **Pre-release**. When no Android signing key is configured, the nightly APK is debug-signed and is only intended for testing. Use the latest stable release for normal use.
+
+## Quick start
+
+1. Install WiCam on your Android phone and on your computer.
+2. Connect both devices to the same trusted Wi-Fi/LAN, or connect the phone using USB and enable USB debugging for ADB mode.
+3. Open WiCam on both devices. Keep the Android camera screen open while pairing.
+4. On the desktop, choose **Connect phone** and display the QR invitation. In Android WiCam, choose **Scan QR** and scan it.
+5. Check the displayed computer identity and complete the one-time verification prompt. Do not approve a device or certificate you do not recognize.
+6. Select the camera, resolution, frame rate, and optional microphone. Start the stream.
+7. For OBS, use the local WiCam preview/relay URL or OBS Virtual Camera integration described in [OBS setup](OBS-SETUP.md).
+
+### Connection modes
+
+- **Local Wi-Fi/LAN:** the recommended pairing path. QR pairing and discovery work without a public relay server.
+- **USB ADB:** an alternative for supported Android devices. WiCam first reserves its stable local port with `adb forward --no-rebind tcp:8765 tcp:8765`, then falls back to ADB `tcp:0` allocation if that port is already occupied. Authorize the computer on the phone when Android asks.
+- **Local WebRTC:** experimental LAN video transport. Enable it only for testing; MJPEG remains the compatibility fallback.
+- **Global Connect:** cross-network rendezvous/STUN/TURN is not part of this release. Do not expect QR pairing to make two devices on unrelated networks reachable by itself.
+
+## Privacy and security
+
+- Pairing uses a short-lived invitation, a one-time PIN, a nonce-bound verification challenge, and pinned TLS certificate identity.
+- The desktop discovers nearby devices automatically while idle and refreshes the list every 15 seconds. Discovery never auto-approves or auto-pairs a new device.
+- The desktop stores trusted device identities locally in the current user's WiCam configuration directory. A changed certificate for a previously trusted device requires explicit approval.
+- The desktop monitors the peer certificate, installation identity, and response health during a session. A certificate/device mismatch, four failed health checks, or four consecutive health responses slower than 2.5 seconds stops the local media session and requires deliberate reconnection.
+- The Android receiver rate-limits repeated invalid-token requests and shows a security notification. Repeated failures from the previously authenticated peer trigger a camera safety stop; unrelated unauthenticated sources cannot remotely shut down the camera.
+- Video and audio are not uploaded to a WiCam cloud media-storage service. In LAN mode, media stays on the local network; USB ADB uses the USB transport. Local WebRTC is experimental.
+- Use WiCam only on networks you trust. A new certificate, unknown device, or unexpected pairing request should be treated as suspicious until verified.
+
+## Updating
+
+WiCam checks the latest stable GitHub Release. Release assets include `build-info.json`, which contains a monotonically increasing build code. Update checks compare this code first and use semantic version as a compatibility fallback for older releases. This prevents a release with a lower display version but a higher build code from being incorrectly treated as old.
+
+Stable release tags must match the root `VERSION` file and require a configured Android signing keystore. The root `VERSION` and `VERSION_CODE` files are the single source of version metadata for Android and desktop builds.
+
+## Building from source
 
 ### Android
 
-1. Download `WiCam.apk` to your phone.
-2. Open the APK and allow installation from that source when Android asks.
-3. Open WiCam and grant Camera and Microphone permissions when you use those features.
-4. Keep WiCam open while pairing for the first time.
+Requirements: JDK 17, Android SDK platform 36, Android Build Tools 36.0.0, and Gradle 8.13.
 
-WiCam currently requires Android 8.0 (API 26) or later.
+```bash
+cd android
+gradle --no-daemon :app:assembleDebug
+```
 
-### Windows
+The debug APK is written under `android/app/build/outputs/apk/debug/`.
 
-1. Download `WiCam.exe` from Releases.
-2. Save it to a folder where you can keep its settings and downloaded USB tools.
-3. Run `WiCam.exe`.
-4. On first launch, Windows may ask whether WiCam can communicate on private networks. Allow it when you intend to use local Wi-Fi discovery.
+### Desktop
 
-If you prefer to run from source, install Python 3.10 or later and use `windows/install.bat`, then `windows/run.bat`.
+Requirements: Python 3.12 recommended, Tk support, and the packages listed in `windows/requirements-ci.txt` and `windows/requirements-webrtc.txt`.
 
-For the optional Local WebRTC preview, Python 3.11 or later is required. Run `windows/install-webrtc.bat` after `install.bat`, restart WiCam, then enable **Experimental Local WebRTC (LAN only)** in the video settings. The one-time setup downloads the optional WebRTC components.
+```bash
+python -m pip install -r windows/requirements-ci.txt
+python -m pip install -r windows/requirements-webrtc.txt
+python -m pip install "sounddevice>=0.5.2" "pyinstaller>=6.10,<7"
+python -m PyInstaller --noconfirm --clean --onefile --name WiCam --paths windows windows/pc_client.py
+```
 
-## Connect your phone to Windows
-
-### QR pairing over Wi-Fi
-
-1. Connect the phone and PC to the same local Wi-Fi network.
-2. Start WiCam on both devices. On Android, start camera streaming so the phone is discoverable.
-3. In WiCam for Windows, open **Receive** and choose **Connect with QR code**.
-4. Scan the QR code shown by the desktop application using WiCam on the phone.
-5. Check the computer name on the phone and approve the request only when it is your computer.
-6. Compare the one-time verification code shown on the phone with the candidate shown on the PC. The PC shows up to four candidates, one at a time. Select **They match** only when the codes are identical. Each candidate is shown once.
-7. Enter the six-digit PIN shown on the phone if the selected connection flow requests it.
-
-The QR invitation expires quickly and can only be used once. It contains connection information, not your long-term private keys or media.
-
-### USB connection with ADB
-
-1. On Android, enable **Developer options** and **USB debugging**.
-2. Connect the phone to Windows with a data-capable USB cable.
-3. Unlock the phone and approve the USB debugging authorization prompt.
-4. In WiCam for Windows, select **USB · ADB**, choose the phone, and connect using the six-digit PIN.
-
-WiCam only creates a port forward for its own connection. It does not enable network ADB or install apps on the phone.
-
-### Manual Wi-Fi pairing
-
-When QR scanning is unavailable, choose the phone from the device list and enter the six-digit PIN shown in the Android app. Both devices must be reachable on the same local network.
-
-## Use the video and audio controls
-
-- Select a resolution and preview frame rate in the Windows Receive tab.
-- Start with a lower resolution on older phones or busy Wi-Fi networks. Increase quality after confirming that the preview is stable.
-- Turn on **Play phone microphone on this computer** to receive phone audio.
-- Use **Audio Only** on Android when you only need microphone audio. Camera capture is not started in this mode.
-- Use the Send tab on Windows to share a PC camera and microphone with another WiCam device.
-
-The available resolutions and frame rates depend on the phone camera, Android encoder, Windows PC, and network conditions. The selected preview settings are not a guarantee that every phone can sustain the same quality.
-
-## OBS Studio
-
-For supported video sessions, copy the **OBS Browser Source URL** from WiCam for Windows and paste it into an OBS Browser Source. Keep WiCam running while OBS uses the local source. The OBS URL is local to the Windows computer and should not be shared publicly.
-
-Audio Only sessions do not provide a video Browser Source. To route phone microphone audio into OBS, select a suitable audio playback or virtual-cable device in Windows and configure OBS to capture that device.
-
-## Security and privacy
-
-- Pairing uses a short-lived, one-time PIN and a per-session visual verification challenge.
-- QR pairing requests require explicit approval on the phone.
-- TLS certificates are pinned during supported device pairing.
-- The visual challenge is a human confirmation step; it does not replace TLS, PIN protection, or safe handling of pairing requests.
-- Do not approve pairing requests you did not start. Do not share screenshots containing active QR invitations, PINs, or session URLs.
-- Video and audio remain on the local connection in the current release. Global Connect across unrelated networks is not available yet.
+For the full platform-specific installer pipeline, push to `main` or create a version tag such as `v1.6.6`. GitHub Actions builds Android, Windows, Linux, and both macOS architectures, runs tests, and publishes the resulting artifacts. Stable tag builds require the Android signing secrets described in [CI and release configuration](docs/CI-RELEASE.md).
 
 ## Troubleshooting
 
-**The phone does not appear on Windows**
+- **Phone not found:** verify both devices are on the same LAN, allow WiCam through the desktop firewall, then scan for devices again.
+- **QR pairing fails:** create a fresh QR invitation. Invitations expire and are single-use. Confirm the displayed computer identity before approving.
+- **Certificate changed:** stop and verify the physical phone. Approve a new certificate only after confirming that you intentionally reinstalled or reset WiCam.
+- **USB not detected:** authorize the computer in Android's USB debugging prompt and confirm that ADB is installed.
+- **No audio:** select an available desktop output device and grant microphone permission on Android.
+- **WebRTC does not connect:** disable Local WebRTC and use the default stream. The current WebRTC mode is experimental and LAN-only.
+- **Linux package does not start:** install the dependencies listed by the package manager and launch WiCam from a terminal to view diagnostics.
 
-- Confirm both devices are on the same Wi-Fi network and that the network allows device-to-device traffic.
-- Allow WiCam through Windows Firewall on private networks.
-- For USB, use a data cable, enable USB debugging, and approve the computer's RSA prompt.
+## Documentation
 
-**QR pairing fails**
-
-- Make a new QR invitation and scan it before it expires.
-- Confirm the computer name and verification code on both devices.
-- Update both the Android and Windows applications to compatible releases.
-
-**The preview stutters or freezes**
-
-- Lower the resolution or frame rate.
-- Move closer to the Wi-Fi access point or use USB ADB.
-- Close other camera or video applications that may be using the phone camera.
-- Check whether the phone is hot or using battery-saving restrictions.
-
-**No microphone audio**
-
-- Grant Microphone permission on Android.
-- Select an available playback device in WiCam for Windows.
-- For OBS, check that the chosen Windows audio device is included in the OBS audio sources.
-
-## Current connection limits
-
-The normal connection path supports local Wi-Fi and USB ADB. The optional Local WebRTC path is an experimental, video-only LAN prototype and is not the default. It uses the existing paired TLS session for signaling and does not configure public STUN/TURN servers. Windows decoding in this prototype is handled by the optional aiortc/PyAV software media stack, so performance varies by PC. Audio continues to use WiCam's existing audio channel. Internet connectivity between unrelated networks, public relay, and the production hardware-accelerated Windows media engine are not available yet. USB Network availability depends on the phone and its USB tethering implementation.
-
-## Languages
-
-- [English](README.md)
-- [Tiếng Việt](docs/README.vi.md)
+- [Vietnamese](docs/README.vi.md)
 - [日本語](docs/README.ja.md)
 - [한국어](docs/README.ko.md)
 - [简体中文](docs/README.zh.md)
+- [OBS setup](OBS-SETUP.md)
+- [CI and release configuration](docs/CI-RELEASE.md)
+- [Security and device identity](docs/SECURITY.md)
 
 ---
 
-WiCam is provided as-is. Always download installers from the official Releases page.
-
-USB fallback note: WiCam may use ADB `tcp:0` allocation when the preferred local port is busy, then removes that exact forward on disconnect.
+WiCam is provided as-is. Keep your phone and desktop software updated, review pairing prompts, and do not expose the local receiver port to untrusted networks.

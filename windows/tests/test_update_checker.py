@@ -21,27 +21,42 @@ def test_stable_version_parser_rejects_prerelease_and_malformed_values() -> None
 
 def test_check_latest_detects_newer_release_and_preserves_release_notes() -> None:
     payload = {
-        "tag_name": "v1.6.5",
-        "html_url": "https://github.com/Hero-Entertainment114/WiCam/releases/tag/v1.6.5",
+        "tag_name": "v2.0.0",
+        "html_url": "https://github.com/Hero-Entertainment114/WiCam/releases/tag/v2.0.0",
         "body": "Bug fixes and improvements.",
+        "assets": [{"name": "build-info.json", "browser_download_url": "https://github.com/Hero-Entertainment114/WiCam/releases/download/v2.0.0/build-info.json"}],
     }
-    response = io.BytesIO(json.dumps(payload).encode("utf-8"))
-    with patch("update_checker.urllib.request.urlopen", return_value=response):
+    api_response = io.BytesIO(json.dumps(payload).encode("utf-8"))
+    build_response = io.BytesIO(json.dumps({"version_code": 198}).encode("utf-8"))
+    with patch("update_checker.urllib.request.urlopen", side_effect=[api_response, build_response]):
         info = check_latest()
 
     assert info.available is True
-    assert info.latest_version == "1.6.5"
-    assert info.release_url.endswith("/v1.6.5")
+    assert info.latest_version == "2.0.0"
+    assert info.release_url.endswith("/v2.0.0")
     assert info.notes == "Bug fixes and improvements."
 
 
 def test_check_latest_does_not_offer_same_or_older_version() -> None:
-    for tag in ("v1.6.3", "v1.6.2"):
+    for tag in ("v1.6.6", "v1.6.5", "v1.6.4"):
         payload = {"tag_name": tag}
         response = io.BytesIO(json.dumps(payload).encode("utf-8"))
         with patch("update_checker.urllib.request.urlopen", return_value=response):
             info = check_latest()
         assert info.available is False
+
+
+def test_check_latest_uses_monotonic_build_code_when_semver_name_is_lower() -> None:
+    payload = {
+        "tag_name": "v1.6.4",
+        "assets": [{"name": "build-info.json", "browser_download_url": "https://github.com/Hero-Entertainment114/WiCam/releases/download/v1.6.4/build-info.json"}],
+    }
+    api = io.BytesIO(json.dumps(payload).encode())
+    build = io.BytesIO(json.dumps({"version_code": 198}).encode())
+    with patch("update_checker.urllib.request.urlopen", side_effect=[api, build]):
+        info = check_latest()
+    assert info.available is True
+    assert info.latest_build_code == 198
 
 
 def test_check_latest_falls_back_to_official_release_page() -> None:
@@ -56,10 +71,12 @@ def test_update_checker_version_matches_android_app_version() -> None:
     import re
 
     root = Path(__file__).resolve().parents[2]
+    version = (root / "VERSION").read_text(encoding="utf-8").strip()
+    version_code = int((root / "VERSION_CODE").read_text(encoding="utf-8").strip())
     gradle_text = (root / "android/app/build.gradle.kts").read_text(encoding="utf-8")
-    checker_text = (root / "windows/update_checker.py").read_text(encoding="utf-8")
-    gradle_version = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_text)
-    checker_version = re.search(r'^CURRENT_VERSION\s*=\s*"([^"]+)"', checker_text, re.MULTILINE)
-    assert gradle_version is not None
-    assert checker_version is not None
-    assert checker_version.group(1) == gradle_version.group(1)
+    checker_text = (root / "windows/version_info.py").read_text(encoding="utf-8")
+    assert 'versionName = wicamVersion' in gradle_text
+    assert 'versionCode = wicamVersionCode' in gradle_text
+    assert f'_read_metadata("VERSION", "{version}")' in checker_text
+    assert version == "1.6.6"
+    assert version_code == 197
