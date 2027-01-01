@@ -460,18 +460,96 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t FILES < <(find release-assets -maxdepth 1 -type f -printf '%p\n' | sort)
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
-          else
+          mapfile -t FILES < <(find release-assets -maxdepth 1 -type f -printf '%p\\n' | sort)
+
+          # Guard against duplicate basenames from merged platform artifacts.
+          declare -A SEEN_ASSET_NAMES=()
+          for file in "${FILES[@]}"; do
+            asset_name="$(basename "$file")"
+            if [[ -n "${SEEN_ASSET_NAMES[$asset_name]:-}" ]]; then
+              echo "Duplicate local release asset name: $asset_name" >&2
+              exit 1
+            fi
+            SEEN_ASSET_NAMES["$asset_name"]=1
+          done
+
+          NIGHTLY_NOTES="Automated preview build for commit ${GITHUB_SHA}. Includes Android APK (debug-signed only when no signing key is configured), Windows EXE, Linux DEB and portable archive, and macOS app ZIPs plus DMGs when runner disk capacity permits. macOS packages are not signed or notarized unless separately configured."
+          STABLE_NOTES="Official WiCam ${VERSION} release. Includes Android APK, Windows executable, Linux installer/archive, macOS app ZIPs and DMGs when available, build metadata, and SHA-256 checksums."
+
+          # Create an empty release when necessary. Uploads are handled below
+          # by an explicit idempotent upsert rather than relying on --clobber.
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             if [[ "$CHANNEL" == "nightly" ]]; then
-              gh release create "$RELEASE_TAG" "${FILES[@]}" --title "WiCam Nightly" --prerelease \
-                --notes "Automated preview build for commit ${GITHUB_SHA}. Includes Android APK (debug-signed only when no signing key is configured), Windows EXE, Linux DEB and portable archive, and macOS app ZIPs plus DMGs when runner disk capacity permits. macOS packages are not signed or notarized unless separately configured."
+              gh release create "$RELEASE_TAG" --title "WiCam Nightly" --prerelease --notes "$NIGHTLY_NOTES"
             else
-              gh release create "$RELEASE_TAG" "${FILES[@]}" --title "WiCam ${VERSION}" --verify-tag \
-                --notes "Official WiCam ${VERSION} release. Includes Android APK, Windows executable, Linux installer/archive, macOS app ZIPs and DMGs when available, build metadata, and SHA-256 checksums."
+              gh release create "$RELEASE_TAG" --title "WiCam ${VERSION}" --verify-tag --notes "$STABLE_NOTES"
             fi
           fi
+
+          RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.id')"
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || { echo "Could not resolve release ID for $RELEASE_TAG." >&2; exit 1; }
+
+          # Release packages are far below GitHub's 100-assets page limit.
+          EXISTING_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
+          UPLOAD_FILES=()
+
+          for file in "${FILES[@]}"; do
+            asset_name="$(basename "$file")"
+            local_sha="$(shasum -a 256 "$file" | awk '{print $1}')"
+            mapfile -t matching_ids < <(
+              jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .id' <<<"$EXISTING_ASSETS"
+            )
+            existing_count="${#matching_ids[@]}"
+            already_current=false
+
+            if [[ "$existing_count" -eq 1 ]]; then
+              existing_digest="$(jq -r --arg name "$asset_name" '[.[] | select(.name == $name) | (.digest // "")] | .[0] // ""' <<<"$EXISTING_ASSETS")"
+              if [[ "$existing_digest" == "sha256:$local_sha" ]]; then
+                already_current=true
+                echo "Release asset unchanged; keeping: $asset_name"
+              fi
+            fi
+
+            if [[ "$already_current" == "true" ]]; then
+              continue
+            fi
+
+            # Delete every old asset with this name. Use numeric IDs directly;
+            # do not parse TSV or depend on shell-specific tab handling.
+            for asset_id in "${matching_ids[@]}"; do
+              [[ "$asset_id" =~ ^[0-9]+$ ]] || continue
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
+            done
+
+            remaining=0
+            for attempt in 1 2 3 4 5; do
+              CURRENT_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
+              remaining="$(jq -r --arg name "$asset_name" '[.[] | select(.name == $name)] | length' <<<"$CURRENT_ASSETS")"
+              [[ "$remaining" == "0" ]] && break
+              sleep 1
+            done
+            [[ "$remaining" == "0" ]] || { echo "Could not clear existing release asset: $asset_name" >&2; exit 1; }
+            UPLOAD_FILES+=("$file")
+          done
+
+          if [[ "${#UPLOAD_FILES[@]}" -gt 0 ]]; then
+            gh release upload "$RELEASE_TAG" "${UPLOAD_FILES[@]}"
+          fi
+
+          # Verify every expected asset exists exactly once and has the
+          # expected SHA-256 digest. This also makes retries idempotent.
+          FINAL_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
+          for file in "${FILES[@]}"; do
+            asset_name="$(basename "$file")"
+            expected_sha="$(shasum -a 256 "$file" | awk '{print $1}')"
+            found_count="$(jq -r --arg name "$asset_name" '[.[] | select(.name == $name)] | length' <<<"$FINAL_ASSETS")"
+            [[ "$found_count" == "1" ]] || { echo "Expected exactly one release asset named $asset_name, found $found_count." >&2; exit 1; }
+            actual_digest="$(jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .digest // empty' <<<"$FINAL_ASSETS")"
+            if [[ -n "$actual_digest" && "$actual_digest" != "sha256:$expected_sha" ]]; then
+              echo "SHA-256 mismatch for uploaded release asset: $asset_name" >&2
+              exit 1
+            fi
+          done
           if [[ "$CHANNEL" == "nightly" ]]; then
             NOTES="Automated preview build for commit ${GITHUB_SHA}. Includes Android APK (debug-signed only when no signing key is configured), Windows EXE, Linux DEB and portable archive, and macOS app ZIPs plus DMGs when runner disk capacity permits. macOS packages are not signed or notarized unless separately configured."
             gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --method PATCH \

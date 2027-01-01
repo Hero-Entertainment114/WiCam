@@ -26,14 +26,31 @@ def test_branch_nightly_is_separate_from_stable_release() -> None:
     assert "RELEASE_TAG=nightly" in WORKFLOW
     assert "--prerelease" in WORKFLOW
     assert 'RELEASE_TAG="$TAG"' in WORKFLOW
-    assert 'gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber' in WORKFLOW
+    assert 'gh release upload "$RELEASE_TAG" "${UPLOAD_FILES[@]}"' in WORKFLOW
     assert "--verify-tag" in WORKFLOW
+    # Do not regress to relying on --clobber: GitHub can still reject an
+    # already-existing asset name with HTTP 422.
+    assert 'gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber' not in WORKFLOW
+
+
+def test_release_asset_upsert_is_idempotent_and_digest_aware() -> None:
+    assert "Duplicate local release asset name" in WORKFLOW
+    assert 'gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq \' .id\'' not in WORKFLOW
+    assert "Release asset unchanged; keeping: $asset_name" in WORKFLOW
+    assert 'gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"' in WORKFLOW
+    assert 'sha256:$local_sha' in WORKFLOW
+    assert 'sha256:$expected_sha' in WORKFLOW
+    assert "Expected exactly one release asset named $asset_name" in WORKFLOW
+    delete_position = WORKFLOW.index('gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"')
+    upload_position = WORKFLOW.index('gh release upload "$RELEASE_TAG" "${UPLOAD_FILES[@]}"')
+    verify_position = WORKFLOW.index("Expected exactly one release asset named $asset_name")
+    assert delete_position < upload_position < verify_position
 
 
 def test_releases_include_monotonic_build_metadata_and_checksums() -> None:
     assert '"version_code": ${VERSION_CODE}' in WORKFLOW
-    assert 'build-info.json' in WORKFLOW
-    assert 'SHA256SUMS.txt' in WORKFLOW
+    assert "build-info.json" in WORKFLOW
+    assert "SHA256SUMS.txt" in WORKFLOW
 
 
 def test_desktop_security_and_updater_modules_are_packaged() -> None:
