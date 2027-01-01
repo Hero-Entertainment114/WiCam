@@ -99,20 +99,51 @@ class DeviceTrustStore:
 
     def _save(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+
+        # POSIX permission bits are meaningful on Linux/macOS. On Windows,
+        # tempfile inherits the parent directory ACL; os.fchmod is unavailable
+        # there and must never be called (it can also leave the temp handle open).
+        if os.name != "nt":
+            try:
+                os.chmod(self.path.parent, 0o700)
+            except OSError:
+                pass
+
+        fd, temporary = tempfile.mkstemp(
+            prefix="trusted_devices.", suffix=".tmp", dir=self.path.parent
+        )
+        open_fd = fd
         try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
-        fd, temporary = tempfile.mkstemp(prefix="trusted_devices.", suffix=".tmp", dir=self.path.parent)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as output:
+            if os.name != "nt" and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+
+            output = os.fdopen(fd, "w", encoding="utf-8")
+            open_fd = -1  # output now owns the descriptor, including on exceptions.
+            with output:
                 json.dump(data, output, ensure_ascii=False, indent=2)
                 output.flush()
                 os.fsync(output.fileno())
+
+            # Atomic replacement keeps a previous valid trust store intact if
+            # serialization or disk I/O fails. Windows inherits ACLs from parent.
+            if os.name != "nt":
+                try:
+                    os.chmod(temporary, 0o600)
+                except OSError:
+                    pass
             os.replace(temporary, self.path)
         finally:
+            if open_fd >= 0:
+                try:
+                    os.close(open_fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(temporary)
             except FileNotFoundError:
+                pass
+            except PermissionError:
+                # A transient Windows antivirus/indexer handle should not mask
+                # the original write/replace error. The temp file is untrusted
+                # scratch data and is safely overwritten on the next save.
                 pass

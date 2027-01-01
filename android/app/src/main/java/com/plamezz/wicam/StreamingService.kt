@@ -1028,7 +1028,7 @@ class StreamingService : LifecycleService() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 manager.createNotificationChannel(NotificationChannel(
                     channelId, UiText.get(this, "security_alert_title"), NotificationManager.IMPORTANCE_HIGH
-                ).apply { description = UiText.get(this, "security_quarantine_title") })
+                ).apply { description = UiText.get(this@StreamingService, "security_quarantine_title") })
             }
             val open = PendingIntent.getActivity(this, 20,
                 Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
@@ -1053,7 +1053,7 @@ class StreamingService : LifecycleService() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 manager.createNotificationChannel(NotificationChannel(
                     channelId, UiText.get(this, "security_alert_title"), NotificationManager.IMPORTANCE_HIGH
-                ).apply { description = UiText.get(this, "security_alert_message").replace("{peer}", "WiCam") })
+                ).apply { description = UiText.get(this@StreamingService, "security_alert_message").replace("{peer}", "WiCam") })
             }
             val open = PendingIntent.getActivity(this, 19,
                 Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),

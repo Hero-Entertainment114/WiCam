@@ -4,7 +4,7 @@ This document distinguishes checks performed in the development container from b
 
 ## Completed locally
 
-- Python regression suite: **148 passed**.
+- Python regression suite before the latest Windows portability patch: **151 passed** after the desktop portability and Android context-receiver fixes.
 - Python module compilation: `python -m compileall -q windows`.
 - GitHub Actions workflow parsed as YAML; all 11 shell script blocks passed `bash -n` after expression placeholders were substituted for syntax-only validation.
 - Desktop UI smoke test under Xvfb: application initialized, rendered, and closed cleanly.
@@ -27,3 +27,14 @@ This document distinguishes checks performed in the development container from b
 4. For each subsequent stable release, increase `VERSION_CODE` above the previous stable release. Do not reuse a build code, even if the human-readable version name changes or is reset.
 
 A source ZIP or a successful Python test run does not mean the platform installers have already been built or published. The GitHub Actions run is the authority for those artifacts.
+
+
+## Windows device-trust persistence fix
+
+The trusted-device store now applies POSIX mode bits only on POSIX systems. Windows uses the inherited ACL from the per-user application-data directory and does not call `os.fchmod` (which is unavailable on Windows). File descriptors are explicitly transferred to the text stream and closed on every exception path before temporary-file cleanup.
+
+## Android notification localization fix
+
+The `NotificationChannel.apply` lambdas in `StreamingService` use the explicit `this@StreamingService` receiver when calling `UiText.get`. Within `apply`, bare `this` refers to the `NotificationChannel`, not the Android service context.
+
+See `BUILD-FIX-DESKTOP-APK-2027-01-01.md` for details of the latest Windows and Android build fixes.

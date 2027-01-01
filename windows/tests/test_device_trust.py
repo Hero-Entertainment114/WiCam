@@ -45,3 +45,30 @@ def test_invalid_certificate_fingerprint_is_rejected(tmp_path):
     store = DeviceTrustStore(tmp_path / "trusted.json")
     with pytest.raises(ValueError):
         store.inspect("a5f71c30-0ab3-48a6-9be5-ea7f8a713c19", "not-a-fingerprint", "Phone")
+
+
+def test_trust_store_saves_when_fchmod_is_unavailable(tmp_path, monkeypatch):
+    """Windows does not expose os.fchmod; trust persistence must still work."""
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    store = DeviceTrustStore(tmp_path / "trusted.json")
+    decision = store.inspect(
+        "a5f71c30-0ab3-48a6-9be5-ea7f8a713c19",
+        "d" * 64,
+        "Windows test phone",
+        "192.168.1.30",
+    )
+
+    store.trust(decision)
+
+    saved = json.loads((tmp_path / "trusted.json").read_text(encoding="utf-8"))
+    assert saved["devices"][decision.device_id]["fingerprint"] == "d" * 64
+    assert not list(tmp_path.glob("trusted_devices.*.tmp"))
+
+
+def test_failed_trust_store_write_closes_and_removes_temp_file(tmp_path):
+    store = DeviceTrustStore(tmp_path / "trusted.json")
+
+    with pytest.raises(TypeError):
+        store._save({"not_json_serializable": object()})
+
+    assert not list(tmp_path.glob("trusted_devices.*.tmp"))

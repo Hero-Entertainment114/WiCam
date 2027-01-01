@@ -385,3 +385,10 @@ def test_android_only_quarantines_after_repeated_failures_from_authenticated_pee
     assert "if (peerIp == lastAuthorizedPeerIp)" in STREAMING_SERVICE
     assert "securityQuarantineProvider(\"Repeated invalid session-token requests" in STREAMING_SERVICE
     assert "Untrusted scanners are rate-limited and notified" in STREAMING_SERVICE
+
+
+def test_notification_channel_localization_uses_service_context_receiver() -> None:
+    assert 'description = UiText.get(this@StreamingService, "security_quarantine_title")' in STREAMING_SERVICE
+    assert 'description = UiText.get(this@StreamingService, "security_alert_message")' in STREAMING_SERVICE
+    assert 'description = UiText.get(this, "security_quarantine_title")' not in STREAMING_SERVICE
+    assert 'description = UiText.get(this, "security_alert_message")' not in STREAMING_SERVICE
