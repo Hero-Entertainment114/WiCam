@@ -489,21 +489,21 @@ jobs:
           RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.id')"
           [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || { echo "Could not resolve release ID for $RELEASE_TAG." >&2; exit 1; }
 
-          EXISTING_ASSETS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
+          # Release packages are far below GitHub's 100-assets page limit.
+          EXISTING_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
           UPLOAD_FILES=()
 
           for file in "${FILES[@]}"; do
             asset_name="$(basename "$file")"
             local_sha="$(shasum -a 256 "$file" | awk '{print $1}')"
-            mapfile -t matching_assets < <(
-              jq -r --arg name "$asset_name" \
-                '.[] | select(.name == $name) | [.id, (.digest // "")] | @tsv' \
-                <<<"$EXISTING_ASSETS"
+            mapfile -t matching_ids < <(
+              jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .id' <<<"$EXISTING_ASSETS"
             )
-
+            existing_count="${#matching_ids[@]}"
             already_current=false
-            if [[ "${#matching_assets[@]}" -eq 1 ]]; then
-              existing_digest="$(cut -f2 <<<"${matching_assets[0]}")"
+
+            if [[ "$existing_count" -eq 1 ]]; then
+              existing_digest="$(jq -r --arg name "$asset_name" '[.[] | select(.name == $name) | (.digest // "")] | .[0] // ""' <<<"$EXISTING_ASSETS")"
               if [[ "$existing_digest" == "sha256:$local_sha" ]]; then
                 already_current=true
                 echo "Release asset unchanged; keeping: $asset_name"
@@ -514,17 +514,16 @@ jobs:
               continue
             fi
 
-            # Remove any existing asset with this name, then poll until the
-            # deletion is visible before creating its replacement.
-            for entry in "${matching_assets[@]}"; do
-              asset_id="${entry%%$'\\t'*}"
+            # Delete every old asset with this name. Use numeric IDs directly;
+            # do not parse TSV or depend on shell-specific tab handling.
+            for asset_id in "${matching_ids[@]}"; do
               [[ "$asset_id" =~ ^[0-9]+$ ]] || continue
               gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
             done
 
             remaining=0
             for attempt in 1 2 3 4 5; do
-              CURRENT_ASSETS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
+              CURRENT_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
               remaining="$(jq -r --arg name "$asset_name" '[.[] | select(.name == $name)] | length' <<<"$CURRENT_ASSETS")"
               [[ "$remaining" == "0" ]] && break
               sleep 1
@@ -539,7 +538,7 @@ jobs:
 
           # Verify every expected asset exists exactly once and has the
           # expected SHA-256 digest. This also makes retries idempotent.
-          FINAL_ASSETS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
+          FINAL_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
           for file in "${FILES[@]}"; do
             asset_name="$(basename "$file")"
             expected_sha="$(shasum -a 256 "$file" | awk '{print $1}')"
