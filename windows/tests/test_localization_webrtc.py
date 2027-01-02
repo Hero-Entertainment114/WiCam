@@ -147,3 +147,19 @@ def test_webrtc_failure_uses_mjpeg_fallback_and_platform_safe_status_handling() 
     assert "def _start_mjpeg_stream(" in source
     assert "def _start_webrtc_fallback(" in source
     assert 'self.adb_button.configure(state="normal")' not in source
+
+
+
+def test_audio_only_disconnect_completes_without_a_video_worker() -> None:
+    import ast
+
+    source = (WINDOWS / "pc_client.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    method = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "disconnect"
+    )
+    method_source = ast.get_source_segment(source, method) or ""
+    assert "video_worker = self.worker" in method_source
+    assert "video_worker is None or not video_worker.is_alive()" in method_source
+    assert 'self.messages.put(("stopped", self.t("video_stopped")))' in method_source
