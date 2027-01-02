@@ -146,8 +146,10 @@ class LocalWebRtcReceiver:
 
         try:
             peer.addTransceiver("video", direction="recvonly")
-            offer = await peer.createOffer()
-            await peer.setLocalDescription(offer)
+            offer = await asyncio.wait_for(peer.createOffer(), timeout=10.0)
+            # setLocalDescription waits for local ICE gathering in aiortc.
+            # Bound it so an adapter/ICE gathering stall can trigger MJPEG fallback.
+            await asyncio.wait_for(peer.setLocalDescription(offer), timeout=12.0)
             if not peer.localDescription:
                 raise RuntimeError("WebRTC did not produce a local SDP offer.")
 
@@ -173,8 +175,11 @@ class LocalWebRtcReceiver:
 
             self.on_state("Local WebRTC: negotiating a direct LAN connection…")
             answer = await asyncio.to_thread(exchange_offer)
-            await peer.setRemoteDescription(
-                RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
+            await asyncio.wait_for(
+                peer.setRemoteDescription(
+                    RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
+                ),
+                timeout=12.0,
             )
 
             if self._stop is None:
