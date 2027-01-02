@@ -11,12 +11,9 @@ from PIL import Image, ImageTk
 
 import platform
 from i18n import translate
+from ui_theme import RoundedSurface, BG, CARD, FIELD, TEXT, MUTED, ACCENT
 
 from sender import PORT, Sender, all_ips, open_firewall
-
-BG, CARD, FIELD = "#0b0f14", "#151c26", "#222c3a"
-TEXT, MUTED, ACCENT = "#f2f5f8", "#93a3b8", "#6ee7c0"
-
 
 class SendPanel(tk.Frame):
     def __init__(self, parent: tk.Widget, on_switch, language: str = "en") -> None:
@@ -36,7 +33,7 @@ class SendPanel(tk.Frame):
         tk.Label(heading, text=self.t("send_caption"), bg=BG, fg=MUTED,
                  font=("Segoe UI", 10), wraplength=820, justify="left").pack(anchor="w", pady=(4, 0))
 
-        controls = tk.Frame(self, bg=CARD, padx=14, pady=12)
+        controls = RoundedSurface(self, fill=CARD, padx=14, pady=12)
         controls.pack(fill="x", pady=(0, 12))
         tk.Label(controls, text=self.t("camera"), bg=CARD, fg=MUTED, font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Combobox(controls, textvariable=self.camera, values=["0", "1", "2", "3"], width=5,
@@ -51,12 +48,14 @@ class SendPanel(tk.Frame):
             ttk.Button(controls, text=self.t("firewall"), command=self.allow_firewall).grid(
                 row=0, column=2, columnspan=2, sticky="e")
 
-        info_card = tk.Frame(self, bg=CARD, padx=14, pady=10)
+        info_card = RoundedSurface(self, fill=CARD, padx=14, pady=10)
         info_card.pack(fill="x", pady=(0, 12))
         self.info_label = tk.Label(info_card, textvariable=self.info, bg=CARD, fg=ACCENT,
                                    font=("Segoe UI", 10), justify="left", anchor="w")
         self.info_label.pack(fill="x")
-        self.view = tk.Label(self, bg="#05080c", fg=MUTED, text=self.t("no_signal").upper(),
+        view_surface = RoundedSurface(self, fill="#05080c", padx=10, pady=10)
+        view_surface.pack(fill="both", expand=True)
+        self.view = tk.Label(view_surface, bg="#05080c", fg=MUTED, text=self.t("no_signal").upper(),
                              font=("Segoe UI", 15, "bold"))
         self.view.pack(fill="both", expand=True)
         self.view.pack_propagate(False)
