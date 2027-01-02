@@ -58,7 +58,7 @@ class SendPanel(tk.Frame):
         self.view = tk.Label(view_surface, bg="#05080c", fg=MUTED, text=self.t("no_signal").upper(),
                              font=("Segoe UI", 15, "bold"))
         self.view.pack(fill="both", expand=True)
-        self.view.pack_propagate(False)
+        view_surface.pack_propagate(False)
 
     def t(self, key: str, **values: object) -> str:
         return translate(self.language, key, **values)
