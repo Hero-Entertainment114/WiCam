@@ -149,6 +149,8 @@ def test_webrtc_failure_uses_mjpeg_fallback_and_platform_safe_status_handling() 
     assert "def _start_mjpeg_stream(" in source
     assert "def _start_webrtc_fallback(" in source
     assert 'self.adb_button.configure(state="normal")' not in source
+    assert 'asyncio.wait_for(peer.setLocalDescription(offer), timeout=12.0)' in (WINDOWS / "webrtc_receiver.py").read_text(encoding="utf-8")
+    assert 'timeout=12.0' in (WINDOWS / "webrtc_receiver.py").read_text(encoding="utf-8")
 
 
 
