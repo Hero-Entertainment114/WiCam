@@ -90,3 +90,60 @@ def test_android_updater_strings_are_localized_for_all_five_languages() -> None:
     for language, body in blocks:
         keys = set(re.findall(r'"([a-z0-9_]+)" to "', body))
         assert required <= keys, language
+
+
+
+def test_webrtc_receiver_reports_connection_failures_once() -> None:
+    import webrtc_receiver
+
+    original = webrtc_receiver.AIORTC_AVAILABLE
+    webrtc_receiver.AIORTC_AVAILABLE = True
+    errors = []
+    states = []
+    try:
+        receiver = webrtc_receiver.LocalWebRtcReceiver(
+            "https://192.168.1.2:8765/video?token=test",
+            on_frame=lambda _frame: None,
+            on_state=states.append,
+            on_error=errors.append,
+        )
+        receiver._report_error(RuntimeError("ICE failed"))
+        receiver._report_error(RuntimeError("duplicate"))
+        assert len(errors) == 1
+        assert "ICE failed" in str(errors[0])
+        assert states and "ICE failed" in states[0]
+    finally:
+        webrtc_receiver.AIORTC_AVAILABLE = original
+
+
+def test_rounded_surface_background_has_antialiased_corners() -> None:
+    from ui_theme import rounded_surface_image
+
+    image = rounded_surface_image(80, 48, fill="#151c26", border="#222c3a", radius=12)
+    assert image.mode == "RGBA"
+    assert image.size == (80, 48)
+    assert image.getpixel((40, 24))[:3] == (21, 28, 38)
+    assert image.getpixel((0, 0))[3] < 255
+
+
+def test_desktop_preview_snapshot_uses_latest_rgb_frame_for_all_transports() -> None:
+    import ast
+
+    source = (WINDOWS / "pc_client.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    method = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "save_snapshot"
+    )
+    method_source = ast.get_source_segment(source, method) or ""
+    assert "self.last_frame" in method_source
+    assert "save_snapshot_frame" in method_source
+    assert "self.last_jpeg" not in method_source
+
+
+def test_webrtc_failure_uses_mjpeg_fallback_and_platform_safe_status_handling() -> None:
+    source = (WINDOWS / "pc_client.py").read_text(encoding="utf-8")
+    assert 'self.messages.put(("webrtc_fallback"' in source
+    assert "def _start_mjpeg_stream(" in source
+    assert "def _start_webrtc_fallback(" in source
+    assert 'self.adb_button.configure(state="normal")' not in source
