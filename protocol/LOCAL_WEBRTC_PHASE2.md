@@ -22,6 +22,7 @@ This prototype adds a direct video-only WebRTC path for peers already paired on 
 ## Fallback and limitations
 
 - MJPEG remains the default and compatibility fallback. Local WebRTC is opt-in.
+- USB ADB is not a supported WebRTC media path: ADB port forwarding carries TCP signaling but does not tunnel ICE's UDP media path. The desktop detects USB/ADB sessions and selects MJPEG immediately instead of waiting for ICE timeout.
 - Audio continues through the existing WiCam audio stream.
 - No cross-network route or TURN fallback is configured.
 - The aiortc/PyAV receive path is a software decode prototype and may use more CPU than a native Windows hardware decoder.

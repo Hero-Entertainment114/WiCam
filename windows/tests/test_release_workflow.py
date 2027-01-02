@@ -68,7 +68,7 @@ def test_releases_include_monotonic_build_metadata_and_checksums() -> None:
 
 
 def test_desktop_security_and_updater_modules_are_packaged() -> None:
-    for module in ("version_info", "device_trust", "security_monitor", "update_checker"):
+    for module in ("version_info", "device_trust", "security_monitor", "update_checker", "ui_theme"):
         assert f"--hidden-import {module}" in WORKFLOW
 
 

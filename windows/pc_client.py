@@ -27,7 +27,8 @@ from PIL import Image, ImageTk
 import net
 from send_panel import SendPanel
 from sender import SenderState, make_server
-from video_utils import fit_frame
+from video_utils import fit_frame, save_snapshot_frame
+from ui_theme import BG, CARD, FIELD, TEXT, MUTED, ACCENT, ON, configure_ttk_theme, rounded_surface
 from mjpeg_reader import MjpegStreamReader
 from connection_utils import make_pair_url, normalize_pairing_code, parse_pair_response
 from security_challenge import build_session_challenge
@@ -50,9 +51,6 @@ DISCOVERY_PORT = 8766
 DISCOVERY_REQUEST = b"WICAM_DISCOVER_V1"
 PHONE_AUDIO_RATE_FALLBACK = 16000
 SETTINGS_PATH = Path.home() / ".wicam.json"
-BG, CARD, FIELD, TEXT, MUTED, ACCENT, ON = "#0b0f14", "#151c26", "#222c3a", "#f2f5f8", "#93a3b8", "#6ee7c0", "#1f6f5b"
-
-
 class WiCamClient:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -66,11 +64,7 @@ class WiCamClient:
         self.root.configure(bg=BG)
         self.ui_font = "Segoe UI" if platform.system() == "Windows" else ("Helvetica Neue" if platform.system() == "Darwin" else "DejaVu Sans")
         self.mono_font = "Cascadia Code" if platform.system() == "Windows" else ("SF Mono" if platform.system() == "Darwin" else "DejaVu Sans Mono")
-        self.style = ttk.Style(self.root)
-        try:
-            self.style.theme_use("clam")
-        except tk.TclError:
-            pass
+        self.style = configure_ttk_theme(self.root)
         st = self.style
         st.configure(".", background=CARD, foreground=TEXT, font=(self.ui_font, 10),
                      bordercolor=FIELD, lightcolor=FIELD, darkcolor=FIELD, troughcolor=BG)
@@ -140,6 +134,9 @@ class WiCamClient:
         self.mirror_var = tk.BooleanVar(value=False)
         self.rotation = 0
         self.last_jpeg: Optional[bytes] = None
+        self.last_frame: Optional[np.ndarray] = None
+        self.video_stream_config: Optional[tuple[str, int, int, int, threading.Event]] = None
+        self._webrtc_fallback_started = False
         self._load_settings()
         self.device_var.set(self.t("device_none"))
         self.audio_device_var.set(self.t("audio_none"))
@@ -187,7 +184,7 @@ class WiCamClient:
 
     def _build_ui(self) -> None:
         def card(parent: tk.Widget, **kwargs: Any) -> tk.Frame:
-            return tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=FIELD, **kwargs)
+            return rounded_surface(parent, **kwargs)
 
         def heading(parent: tk.Widget, key: str, **kwargs: Any) -> tk.Label:
             return tk.Label(parent, text=self.t(key), bg=CARD, fg=ACCENT,
@@ -220,9 +217,10 @@ class WiCamClient:
 
         actions = tk.Frame(header, bg=BG)
         actions.pack(side="right")
-        tk.Label(actions, textvariable=self.connection_state_var, bg=CARD, fg=ACCENT,
-                 font=(self.ui_font, 10, "bold"), padx=14, pady=9,
-                 highlightthickness=1, highlightbackground=FIELD).pack(side="left", padx=(0, 9))
+        state_chip = rounded_surface(actions, fill=CARD, padx=14, pady=9)
+        state_chip.pack(side="left", padx=(0, 9))
+        tk.Label(state_chip, textvariable=self.connection_state_var, bg=CARD, fg=ACCENT,
+                 font=(self.ui_font, 10, "bold")).pack()
         language_values = list(LANGUAGES.values())
         self.language_display_var = tk.StringVar(value=LANGUAGES.get(self.language_var.get(), "English"))
         self.language_combo = ttk.Combobox(actions, textvariable=self.language_display_var,
@@ -364,7 +362,7 @@ class WiCamClient:
         ttk.Checkbutton(preview_header, text=self.t("mirror"), variable=self.mirror_var).pack(side="left", padx=4)
         ttk.Button(preview_header, text=self.t("fullscreen"), command=self.toggle_fullscreen).pack(side="right")
 
-        stage_shell = tk.Frame(right, bg="#080d13", highlightthickness=1, highlightbackground=FIELD)
+        stage_shell = rounded_surface(right, fill="#080d13", padx=12, pady=12)
         stage_shell.pack(fill="both", expand=True)
         stage = tk.Frame(stage_shell, bg="#080d13", padx=12, pady=12)
         stage.pack(fill="both", expand=True)
@@ -450,17 +448,31 @@ class WiCamClient:
         return image
 
     def save_snapshot(self) -> None:
+        if not self.running:
+            self.status_var.set(self.t("snap_none"))
+            return
+        frame = self.last_frame
         jpeg = self.last_jpeg
-        if not (self.running and jpeg):
+        if jpeg:
+            # Preserve the original MJPEG resolution instead of saving the
+            # potentially downscaled preview canvas. WebRTC uses last_frame.
+            try:
+                with Image.open(io.BytesIO(jpeg)) as source:
+                    frame = np.array(source.convert("RGB"), dtype=np.uint8)
+            except (OSError, ValueError):
+                frame = self.last_frame
+        if frame is None:
             self.status_var.set(self.t("snap_none"))
             return
         try:
-            folder = Path.home() / "Pictures" / "WiCam"
-            folder.mkdir(parents=True, exist_ok=True)
-            path = folder / f"wicam-{time.strftime('%Y%m%d-%H%M%S')}.jpg"
-            self._transform(Image.open(io.BytesIO(jpeg))).save(path, quality=95)
+            path = save_snapshot_frame(
+                frame,
+                Path.home() / "Pictures" / "WiCam",
+                rotation=self.rotation,
+                mirror=self.mirror_var.get(),
+            )
             self.status_var.set(self.t("snap_saved", path=path))
-        except OSError as error:
+        except (OSError, ValueError) as error:
             self.status_var.set(self.t("snap_error", error=error))
 
     def install_adb(self) -> None:
@@ -1119,6 +1131,10 @@ class WiCamClient:
         )
         video_stop_event = threading.Event()
         self.stop_event = video_stop_event
+        self.last_frame = None
+        self.last_jpeg = None
+        self.video_stream_config = (video_url, width, height, preview_fps, video_stop_event) if video_url else None
+        self._webrtc_fallback_started = False
         audio_stop_event = threading.Event()
         self.audio_stop_event = audio_stop_event
         self.running = True
@@ -1131,21 +1147,31 @@ class WiCamClient:
         )
         self.metrics_var.set(self.t("metrics_audio_only") if audio_only else self.t("metrics_measuring"))
         if video_url:
-            if self.local_webrtc_var.get() and AIORTC_AVAILABLE:
-                self.webrtc_receiver = LocalWebRtcReceiver(
-                    video_url,
-                    on_frame=self._queue_video_frame,
-                    on_state=lambda state: self.messages.put(("webrtc_state", state)),
-                )
-                self.webrtc_receiver.start()
+            video_parts = urllib.parse.urlsplit(video_url)
+            is_usb_transport = (
+                self.active_adb_forward is not None
+                or "usb" in connection_label.casefold()
+                or (video_parts.hostname or "").casefold() in {"127.0.0.1", "localhost", "::1"}
+            )
+            if self.local_webrtc_var.get() and AIORTC_AVAILABLE and is_usb_transport:
+                # ADB forwards TCP signaling, not the UDP media path required by ICE.
+                # Use the reliable tunneled MJPEG transport immediately on USB/ADB.
+                self.metrics_var.set(self.t("metrics_fallback"))
+                self.status_var.set(self.t("webrtc_lan_only_usb"))
+                self._start_mjpeg_stream(video_url, width, height, preview_fps, video_stop_event)
+            elif self.local_webrtc_var.get() and AIORTC_AVAILABLE:
+                try:
+                    self.webrtc_receiver = LocalWebRtcReceiver(
+                        video_url,
+                        on_frame=self._queue_video_frame,
+                        on_state=lambda state: self.messages.put(("webrtc_state", state)),
+                        on_error=lambda error: self.messages.put(("webrtc_fallback", str(error))),
+                    )
+                    self.webrtc_receiver.start()
+                except Exception as error:
+                    self.messages.put(("webrtc_fallback", str(error)))
             else:
-                self.worker = threading.Thread(
-                    target=self._stream_worker,
-                    args=(video_url, width, height, preview_fps, video_stop_event),
-                    daemon=True,
-                    name="WiCam-video",
-                )
-                self.worker.start()
+                self._start_mjpeg_stream(video_url, width, height, preview_fps, video_stop_event)
             parts = urllib.parse.urlsplit(video_url)
         else:
             parts = urllib.parse.urlsplit(audio_url)
@@ -1175,6 +1201,36 @@ class WiCamClient:
                 name="WiCam-audio",
             )
             self.audio_worker.start()
+
+    def _start_mjpeg_stream(
+        self, video_url: str, width: int, height: int, preview_fps: int,
+        stop_event: threading.Event,
+    ) -> None:
+        self.worker = threading.Thread(
+            target=self._stream_worker,
+            args=(video_url, width, height, preview_fps, stop_event),
+            daemon=True,
+            name="WiCam-video",
+        )
+        self.worker.start()
+
+    def _start_webrtc_fallback(self, reason: str) -> None:
+        if not self.running or self.stop_event.is_set() or self._webrtc_fallback_started:
+            return
+        config = self.video_stream_config
+        if config is None:
+            return
+        self._webrtc_fallback_started = True
+        # on_error stops the WebRTC worker; let its own thread close the peer.
+        self.webrtc_receiver = None
+        self.connection_state_var.set("● MJPEG")
+        self.metrics_var.set(self.t("metrics_fallback"))
+        self.status_var.set(self.t("webrtc_fallback", error=reason))
+        self._start_mjpeg_stream(*config)
+
+    def _stop_webrtc_receiver(self, receiver: LocalWebRtcReceiver, status: str) -> None:
+        receiver.stop(timeout=20.0)
+        self.messages.put(("stopped", status))
 
     def _session_worker(self, base: str, token: str, stop_event: threading.Event) -> None:
         """Notice when the sending device asks to swap roles."""
@@ -1238,9 +1294,21 @@ class WiCamClient:
         if self.peer_security_monitor is not None:
             self.peer_security_monitor.stop()
             self.peer_security_monitor = None
-        if self.webrtc_receiver is not None:
-            self.webrtc_receiver.stop()
+        receiver = self.webrtc_receiver
+        if receiver is not None:
             self.webrtc_receiver = None
+            threading.Thread(
+                target=self._stop_webrtc_receiver,
+                args=(receiver, self.t("video_stopped")),
+                daemon=True,
+                name="WiCam-WebRTC-stop",
+            ).start()
+        else:
+            # Audio-only sessions have no video worker to emit the usual
+            # "stopped" event. Complete their UI/session teardown explicitly.
+            video_worker = self.worker
+            if video_worker is None or not video_worker.is_alive():
+                self.messages.put(("stopped", self.t("video_stopped")))
         self._close_audio_response()
         self._release_stream_reader()
         self.connection_state_var.set(self.t("state_stopping"))
@@ -1540,10 +1608,13 @@ class WiCamClient:
                 elif kind == "adb_ready":
                     self.status_var.set(str(message))
                 elif kind == "webrtc_state":
-                    self.status_var.set(str(message))
-                    self.metrics_var.set("LOCAL WEBRTC · LAN EXPERIMENTAL" if "connected" in str(message).lower() else str(message))
-                    self.adb_button.configure(state="normal")
-                    self.discover_devices()
+                    state_text = str(message)
+                    self.status_var.set(state_text)
+                    if "receiving direct lan video" in state_text.lower():
+                        self.connection_state_var.set("● WEBRTC · LAN")
+                        self.metrics_var.set("LOCAL WEBRTC · LAN EXPERIMENTAL")
+                elif kind == "webrtc_fallback":
+                    self._start_webrtc_fallback(str(message))
                 elif kind == "update_error":
                     self.status_var.set(self.t("update_error", error=message))
                 elif kind == "status":
@@ -1650,6 +1721,10 @@ class WiCamClient:
                     self.stop_button.configure(state="disabled")
                     self.metrics_var.set(self.t("metrics_stopped"))
                     self.photo = None
+                    self.last_frame = None
+                    self.last_jpeg = None
+                    self.video_stream_config = None
+                    self._webrtc_fallback_started = False
                     while True:
                         try:
                             self.frames.get_nowait()
@@ -1668,6 +1743,7 @@ class WiCamClient:
         except queue.Empty:
             pass
         if frame is not None:
+            self.last_frame = np.ascontiguousarray(frame).copy()
             image = self._transform(Image.fromarray(frame))
             max_width = max(320, self.preview_label.winfo_width() - 24)
             max_height = max(220, self.preview_label.winfo_height() - 24)

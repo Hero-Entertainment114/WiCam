@@ -32,7 +32,7 @@ Bản macOS từ workflow công khai chưa được ký và notarize nếu khôn
 
 - **Wi-Fi/LAN:** cách ghép nối khuyến nghị, không cần Internet hay máy chủ relay.
 - **USB ADB:** phương án thay thế trên thiết bị Android hỗ trợ ADB.
-- **Local WebRTC:** thử nghiệm truyền video trong LAN. MJPEG vẫn là phương án tương thích mặc định.
+- **Local WebRTC:** thử nghiệm truyền video qua Wi-Fi/LAN trực tiếp, không hỗ trợ đường hầm USB/ADB. USB/ADB dùng MJPEG vì ADB chỉ chuyển tiếp TCP signaling, không chuyển tiếp media UDP của WebRTC. Nếu thương lượng LAN thất bại hoặc không nhận được frame đầu tiên, desktop tự chuyển về MJPEG. Chụp ảnh dùng frame mới nhất ở cả hai chế độ.
 - **Global Connect:** kết nối xuyên mạng bằng rendezvous/STUN/TURN chưa có trong bản này. QR không tự làm cho hai thiết bị ở hai mạng bất kỳ có thể kết nối.
 
 ## Quyền riêng tư và bảo mật
