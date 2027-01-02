@@ -239,7 +239,7 @@ jobs:
             --hidden-import webrtc_receiver --hidden-import net --hidden-import sender \
             --hidden-import send_panel --hidden-import connect_core \
             --hidden-import connection_utils --hidden-import security_challenge \
-            --hidden-import mjpeg_reader --hidden-import video_utils --hidden-import ui_theme \
+            --hidden-import mjpeg_reader --hidden-import video_utils \
             --hidden-import adb_transport --hidden-import i18n \
             "${EXTRA[@]}" windows/pc_client.py
           mkdir -p dist
