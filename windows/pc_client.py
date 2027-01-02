@@ -1147,7 +1147,19 @@ class WiCamClient:
         )
         self.metrics_var.set(self.t("metrics_audio_only") if audio_only else self.t("metrics_measuring"))
         if video_url:
-            if self.local_webrtc_var.get() and AIORTC_AVAILABLE:
+            video_parts = urllib.parse.urlsplit(video_url)
+            is_usb_transport = (
+                self.active_adb_forward is not None
+                or "usb" in connection_label.casefold()
+                or (video_parts.hostname or "").casefold() in {"127.0.0.1", "localhost", "::1"}
+            )
+            if self.local_webrtc_var.get() and AIORTC_AVAILABLE and is_usb_transport:
+                # ADB forwards TCP signaling, not the UDP media path required by ICE.
+                # Use the reliable tunneled MJPEG transport immediately on USB/ADB.
+                self.metrics_var.set(self.t("metrics_fallback"))
+                self.status_var.set(self.t("webrtc_lan_only_usb"))
+                self._start_mjpeg_stream(video_url, width, height, preview_fps, video_stop_event)
+            elif self.local_webrtc_var.get() and AIORTC_AVAILABLE:
                 try:
                     self.webrtc_receiver = LocalWebRtcReceiver(
                         video_url,
