@@ -93,3 +93,13 @@ def test_macos_dmg_is_created_before_zip_and_fallback_is_available() -> None:
     assert dmg_position < zip_position
     assert 'DMG_CREATED=false' in WORKFLOW
     assert 'DMG_CREATED=true' in WORKFLOW
+
+
+
+def test_release_asset_paths_are_null_delimited() -> None:
+    # Paths must survive spaces and arbitrary characters. A literal "\\n"
+    # from find -printf is not a record separator and collapses all paths
+    # into one array entry, causing shasum to treat the list as one filename.
+    assert "mapfile -d '' -t FILES" in WORKFLOW
+    assert "find release-assets -maxdepth 1 -type f -print0 | sort -z" in WORKFLOW
+    assert "mapfile -t FILES < <(find release-assets -maxdepth 1 -type f -printf" not in WORKFLOW

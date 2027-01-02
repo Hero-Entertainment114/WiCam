@@ -460,7 +460,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t FILES < <(find release-assets -maxdepth 1 -type f -printf '%p\\n' | sort)
+          mapfile -d '' -t FILES < <(find release-assets -maxdepth 1 -type f -print0 | sort -z)
 
           # Guard against duplicate basenames from merged platform artifacts.
           declare -A SEEN_ASSET_NAMES=()
