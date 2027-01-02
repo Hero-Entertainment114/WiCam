@@ -22,7 +22,7 @@ def test_all_desktop_translations_include_sequential_challenge_and_webrtc_labels
     required = {
         "challenge_title", "challenge_body", "challenge_step", "challenge_match",
         "challenge_next", "challenge_cancel", "challenge_failed",
-        "webrtc_local", "webrtc_missing", "language",
+        "webrtc_local", "webrtc_missing", "webrtc_fallback", "metrics_fallback", "language",
     }
     for language, values in TEXT.items():
         assert required <= set(values), language
