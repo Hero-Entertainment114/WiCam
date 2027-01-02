@@ -43,6 +43,20 @@ jobs:
         run: python -m compileall -q windows
       - name: Run regression tests
         run: python -m pytest windows/tests -q
+      - name: Build source ZIP for pull request validation
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          mkdir -p dist-source
+          git archive --format=zip --prefix=WiCam-1.6.6-Build-Fix/ HEAD > dist-source/WiCam-1.6.6-Build-Fix-Source.zip
+      - name: Upload source ZIP
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: WiCam-Source
+          path: dist-source/WiCam-1.6.6-Build-Fix-Source.zip
+          if-no-files-found: error
+          retention-days: 7
 
   android:
     name: Build Android APK
@@ -406,6 +420,47 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
+          # Normalize metadata aliases emitted by different platform jobs.
+          # GitHub release assets cannot safely contain names that differ only
+          # by letter case, so keep one canonical lowercase asset per value.
+          python - <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path("release-assets")
+          aliases = {
+              "version.txt": {"version.txt", "VERSION.txt"},
+              "version-code.txt": {"version-code.txt", "VERSION_CODE.txt"},
+          }
+          for canonical, names in aliases.items():
+              folded_names = {name.casefold() for name in names}
+              matches = sorted(
+                  (path for path in root.iterdir()
+                   if path.is_file() and path.name.casefold() in folded_names),
+                  key=lambda path: (path.name != canonical, path.name),
+              )
+              if not matches:
+                  continue
+              values = {path.read_text(encoding="utf-8").strip() for path in matches}
+              if len(values) != 1:
+                  details = [(path.name, path.read_text(encoding="utf-8").strip()) for path in matches]
+                  print(f"Conflicting metadata values for {canonical}: {details}", file=sys.stderr)
+                  raise SystemExit(1)
+              value = values.pop()
+              for path in matches:
+                  path.unlink()
+              (root / canonical).write_text(value + "\n", encoding="utf-8")
+
+          seen = {}
+          for path in sorted(path for path in root.iterdir() if path.is_file()):
+              key = path.name.casefold()
+              if key in seen:
+                  print(f"Release assets collide ignoring case: {seen[key]} and {path.name}", file=sys.stderr)
+                  raise SystemExit(1)
+              seen[key] = path.name
+          PY
+
           VERSION="$(tr -d '\r\n' < VERSION)"
           VERSION_CODE="$(tr -d '\r\n' < VERSION_CODE)"
           [[ -n "$(find release-assets -maxdepth 1 -type f \( -name 'WiCam.apk' -o -name 'WiCam-debug.apk' \) -print -quit)" ]]
@@ -497,14 +552,15 @@ jobs:
             asset_name="$(basename "$file")"
             local_sha="$(shasum -a 256 "$file" | awk '{print $1}')"
             mapfile -t matching_ids < <(
-              jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .id' <<<"$EXISTING_ASSETS"
+              jq -r --arg name "$asset_name" '.[] | select((.name | ascii_downcase) == ($name | ascii_downcase)) | .id' <<<"$EXISTING_ASSETS"
             )
             existing_count="${#matching_ids[@]}"
             already_current=false
 
             if [[ "$existing_count" -eq 1 ]]; then
-              existing_digest="$(jq -r --arg name "$asset_name" '[.[] | select(.name == $name) | (.digest // "")] | .[0] // ""' <<<"$EXISTING_ASSETS")"
-              if [[ "$existing_digest" == "sha256:$local_sha" ]]; then
+              existing_name="$(jq -r --arg name "$asset_name" '[.[] | select((.name | ascii_downcase) == ($name | ascii_downcase)) | .name] | .[0] // ""' <<<"$EXISTING_ASSETS")"
+              existing_digest="$(jq -r --arg name "$asset_name" '[.[] | select((.name | ascii_downcase) == ($name | ascii_downcase)) | (.digest // "")] | .[0] // ""' <<<"$EXISTING_ASSETS")"
+              if [[ "$existing_name" == "$asset_name" && "$existing_digest" == "sha256:$local_sha" ]]; then
                 already_current=true
                 echo "Release asset unchanged; keeping: $asset_name"
               fi
@@ -524,7 +580,7 @@ jobs:
             remaining=0
             for attempt in 1 2 3 4 5; do
               CURRENT_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")"
-              remaining="$(jq -r --arg name "$asset_name" '[.[] | select(.name == $name)] | length' <<<"$CURRENT_ASSETS")"
+              remaining="$(jq -r --arg name "$asset_name" '[.[] | select((.name | ascii_downcase) == ($name | ascii_downcase))] | length' <<<"$CURRENT_ASSETS")"
               [[ "$remaining" == "0" ]] && break
               sleep 1
             done
@@ -542,9 +598,11 @@ jobs:
           for file in "${FILES[@]}"; do
             asset_name="$(basename "$file")"
             expected_sha="$(shasum -a 256 "$file" | awk '{print $1}')"
-            found_count="$(jq -r --arg name "$asset_name" '[.[] | select(.name == $name)] | length' <<<"$FINAL_ASSETS")"
-            [[ "$found_count" == "1" ]] || { echo "Expected exactly one release asset named $asset_name, found $found_count." >&2; exit 1; }
-            actual_digest="$(jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .digest // empty' <<<"$FINAL_ASSETS")"
+            found_count="$(jq -r --arg name "$asset_name" '[.[] | select((.name | ascii_downcase) == ($name | ascii_downcase))] | length' <<<"$FINAL_ASSETS")"
+            [[ "$found_count" == "1" ]] || { echo "Expected exactly one release asset named $asset_name (case-insensitive), found $found_count." >&2; exit 1; }
+            actual_name="$(jq -r --arg name "$asset_name" '.[] | select((.name | ascii_downcase) == ($name | ascii_downcase)) | .name' <<<"$FINAL_ASSETS")"
+            [[ "$actual_name" == "$asset_name" ]] || { echo "Release asset casing mismatch: expected $asset_name, found $actual_name." >&2; exit 1; }
+            actual_digest="$(jq -r --arg name "$asset_name" '.[] | select((.name | ascii_downcase) == ($name | ascii_downcase)) | .digest // empty' <<<"$FINAL_ASSETS")"
             if [[ -n "$actual_digest" && "$actual_digest" != "sha256:$expected_sha" ]]; then
               echo "SHA-256 mismatch for uploaded release asset: $asset_name" >&2
               exit 1
