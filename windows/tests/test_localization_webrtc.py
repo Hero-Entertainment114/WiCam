@@ -22,7 +22,7 @@ def test_all_desktop_translations_include_sequential_challenge_and_webrtc_labels
     required = {
         "challenge_title", "challenge_body", "challenge_step", "challenge_match",
         "challenge_next", "challenge_cancel", "challenge_failed",
-        "webrtc_local", "webrtc_missing", "webrtc_fallback", "metrics_fallback", "language",
+        "webrtc_local", "webrtc_missing", "webrtc_fallback", "metrics_fallback", "webrtc_lan_only_usb", "language",
     }
     for language, values in TEXT.items():
         assert required <= set(values), language
@@ -148,6 +148,9 @@ def test_webrtc_failure_uses_mjpeg_fallback_and_platform_safe_status_handling() 
     assert 'self.messages.put(("webrtc_fallback"' in source
     assert "def _start_mjpeg_stream(" in source
     assert "def _start_webrtc_fallback(" in source
+    assert "is_usb_transport" in source
+    assert 'self.t("webrtc_lan_only_usb")' in source
+    assert "ADB forwards TCP signaling, not the UDP media path required by ICE." in source
     assert 'self.adb_button.configure(state="normal")' not in source
     assert 'asyncio.wait_for(peer.setLocalDescription(offer), timeout=12.0)' in (WINDOWS / "webrtc_receiver.py").read_text(encoding="utf-8")
     assert 'timeout=12.0' in (WINDOWS / "webrtc_receiver.py").read_text(encoding="utf-8")
