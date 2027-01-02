@@ -1585,7 +1585,7 @@ class WiCamClient:
                 elif kind == "webrtc_state":
                     state_text = str(message)
                     self.status_var.set(state_text)
-                    if "connected" in state_text.lower():
+                    if "receiving direct lan video" in state_text.lower():
                         self.connection_state_var.set("● WEBRTC · LAN")
                         self.metrics_var.set("LOCAL WEBRTC · LAN EXPERIMENTAL")
                 elif kind == "webrtc_fallback":
