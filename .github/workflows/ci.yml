@@ -87,46 +87,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          # Artifacts are merged from Windows, Linux and Android runners.
-          # Normalize known metadata aliases because GitHub release asset
-          # names can collide when their case differs (VERSION.txt vs version.txt).
-          python - <<'PY'
-          from pathlib import Path
-          import sys
-
-          root = Path("release-assets")
-          aliases = {
-              "version.txt": {"version.txt", "VERSION.txt"},
-              "version-code.txt": {"version-code.txt", "VERSION_CODE.txt"},
-          }
-          for canonical, names in aliases.items():
-              matches = sorted(
-                  (p for p in root.iterdir() if p.is_file() and p.name.casefold() in {n.casefold() for n in names}),
-                  key=lambda p: (p.name != canonical, p.name),
-              )
-              if not matches:
-                  continue
-              contents = {p.read_text(encoding="utf-8").strip() for p in matches}
-              if len(contents) != 1:
-                  print(f"Conflicting metadata values for {canonical}: {[(p.name, p.read_text(encoding='utf-8').strip()) for p in matches]}", file=sys.stderr)
-                  raise SystemExit(1)
-              value = contents.pop()
-              for path in matches:
-                  path.unlink()
-              (root / canonical).write_text(value + "\\n", encoding="utf-8")
-
-          # Validate the final asset namespace case-insensitively before
-          # generating checksums or contacting the GitHub Releases API.
-          seen = {}
-          for path in sorted(p for p in root.iterdir() if p.is_file()):
-              key = path.name.casefold()
-              if key in seen:
-                  print(f"Release assets collide ignoring case: {seen[key]} and {path.name}", file=sys.stderr)
-                  raise SystemExit(1)
-              seen[key] = path.name
-          PY
-
           VERSION="$(tr -d '\r\n' < VERSION)"
           CODE="$(tr -d '\r\n' < VERSION_CODE)"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -460,6 +420,47 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
+          # Normalize metadata aliases emitted by different platform jobs.
+          # GitHub release assets cannot safely contain names that differ only
+          # by letter case, so keep one canonical lowercase asset per value.
+          python - <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path("release-assets")
+          aliases = {
+              "version.txt": {"version.txt", "VERSION.txt"},
+              "version-code.txt": {"version-code.txt", "VERSION_CODE.txt"},
+          }
+          for canonical, names in aliases.items():
+              folded_names = {name.casefold() for name in names}
+              matches = sorted(
+                  (path for path in root.iterdir()
+                   if path.is_file() and path.name.casefold() in folded_names),
+                  key=lambda path: (path.name != canonical, path.name),
+              )
+              if not matches:
+                  continue
+              values = {path.read_text(encoding="utf-8").strip() for path in matches}
+              if len(values) != 1:
+                  details = [(path.name, path.read_text(encoding="utf-8").strip()) for path in matches]
+                  print(f"Conflicting metadata values for {canonical}: {details}", file=sys.stderr)
+                  raise SystemExit(1)
+              value = values.pop()
+              for path in matches:
+                  path.unlink()
+              (root / canonical).write_text(value + "\n", encoding="utf-8")
+
+          seen = {}
+          for path in sorted(path for path in root.iterdir() if path.is_file()):
+              key = path.name.casefold()
+              if key in seen:
+                  print(f"Release assets collide ignoring case: {seen[key]} and {path.name}", file=sys.stderr)
+                  raise SystemExit(1)
+              seen[key] = path.name
+          PY
+
           VERSION="$(tr -d '\r\n' < VERSION)"
           VERSION_CODE="$(tr -d '\r\n' < VERSION_CODE)"
           [[ -n "$(find release-assets -maxdepth 1 -type f \( -name 'WiCam.apk' -o -name 'WiCam-debug.apk' \) -print -quit)" ]]
