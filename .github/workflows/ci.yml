@@ -340,41 +340,21 @@ jobs:
             fi
           fi
 
-          MOUNT="$RUNNER_TEMP/wicam-dmg-mount"
-          mkdir -p "$MOUNT"
-          cleanup_dmg_mount() {
-            if mount | grep -Fq "$MOUNT"; then
-              hdiutil detach "$MOUNT" -force || true
-            fi
-          }
-          trap cleanup_dmg_mount EXIT
-
+          # Build the portable ZIP from the original app bundle instead of
+          # mounting the newly-created DMG. This avoids APFS synthesized-disk
+          # eject races (hdiutil exit 16 / Resource busy) on macOS Intel runners.
+          # The DMG and ZIP are two independent packages of the same app.
           if [[ "$DMG_CREATED" == "true" ]]; then
             test -s "$DMG"
-            # Mount first. If the mount cannot be opened, preserve the app and
-            # fall back to its ZIP instead of failing the whole macOS job.
-            if hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"; then
-              # The DMG contains the complete app. Remove the source bundle,
-              # then make the ZIP from the mounted copy. This avoids keeping
-              # app + DMG + ZIP on disk at the same time.
-              rm -rf "$APP"
-              ditto -c -k --sequesterRsrc --keepParent "$MOUNT/WiCam.app" "$ZIP"
-              hdiutil detach "$MOUNT"
-              (cd dist && shasum -a 256 "$(basename "$ZIP")" "$(basename "$DMG")" > "SHA256-macOS-${ARCH}.txt")
-            else
-              echo "::warning::Could not mount the created DMG. Keeping the portable ZIP instead."
-              rm -f "$DMG"
-              ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
-              rm -rf "$APP"
-              (cd dist && shasum -a 256 "$(basename "$ZIP")" > "SHA256-macOS-${ARCH}.txt")
-            fi
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+            (cd dist && shasum -a 256 "$(basename "$ZIP")" "$(basename "$DMG")" > "SHA256-macOS-${ARCH}.txt")
           else
             # When hdiutil cannot allocate enough temporary space, keep the
             # portable app ZIP as the supported release artifact.
             ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
-            rm -rf "$APP"
             (cd dist && shasum -a 256 "$(basename "$ZIP")" > "SHA256-macOS-${ARCH}.txt")
           fi
+          rm -rf "$APP"
           test -s "$ZIP"
           echo "Disk space after macOS packaging:"
           df -h / "$RUNNER_TEMP" || true
