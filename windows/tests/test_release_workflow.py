@@ -34,12 +34,14 @@ def test_branch_nightly_is_separate_from_stable_release() -> None:
 
 
 def test_release_metadata_assets_are_normalized_case_insensitively() -> None:
-    assert "version.txt" in WORKFLOW
-    assert "version-code.txt" in WORKFLOW
-    assert "p.name.casefold()" in WORKFLOW
-    assert "Release assets collide ignoring case" in WORKFLOW
-    assert "VERSION.txt" in WORKFLOW
-    assert "VERSION_CODE.txt" in WORKFLOW
+    release_prep = WORKFLOW.split("Prepare release metadata and checksums", 1)[1]
+    release_prep = release_prep.split("Publish or update release", 1)[0]
+    assert "version.txt" in release_prep
+    assert "version-code.txt" in release_prep
+    assert "path.name.casefold()" in release_prep
+    assert "Release assets collide ignoring case" in release_prep
+    assert "VERSION.txt" in release_prep
+    assert "VERSION_CODE.txt" in release_prep
 
 
 def test_release_asset_upsert_is_idempotent_and_digest_aware() -> None:
@@ -47,7 +49,7 @@ def test_release_asset_upsert_is_idempotent_and_digest_aware() -> None:
     assert 'gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq \' .id\'' not in WORKFLOW
     assert "Release asset unchanged; keeping: $asset_name" in WORKFLOW
     assert "ascii_downcase" in WORKFLOW
-    assert 'existing_name == "$asset_name"' in WORKFLOW
+    assert '"$existing_name" == "$asset_name"' in WORKFLOW
     assert "Release asset casing mismatch" in WORKFLOW
     assert 'gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"' in WORKFLOW
     assert 'sha256:$local_sha' in WORKFLOW
