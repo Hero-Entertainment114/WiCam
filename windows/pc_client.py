@@ -448,8 +448,20 @@ class WiCamClient:
         return image
 
     def save_snapshot(self) -> None:
+        if not self.running:
+            self.status_var.set(self.t("snap_none"))
+            return
         frame = self.last_frame
-        if not (self.running and frame is not None):
+        jpeg = self.last_jpeg
+        if jpeg:
+            # Preserve the original MJPEG resolution instead of saving the
+            # potentially downscaled preview canvas. WebRTC uses last_frame.
+            try:
+                with Image.open(io.BytesIO(jpeg)) as source:
+                    frame = np.array(source.convert("RGB"), dtype=np.uint8)
+            except (OSError, ValueError):
+                frame = self.last_frame
+        if frame is None:
             self.status_var.set(self.t("snap_none"))
             return
         try:
@@ -1120,6 +1132,7 @@ class WiCamClient:
         video_stop_event = threading.Event()
         self.stop_event = video_stop_event
         self.last_frame = None
+        self.last_jpeg = None
         self.video_stream_config = (video_url, width, height, preview_fps, video_stop_event) if video_url else None
         self._webrtc_fallback_started = False
         audio_stop_event = threading.Event()
@@ -1697,6 +1710,7 @@ class WiCamClient:
                     self.metrics_var.set(self.t("metrics_stopped"))
                     self.photo = None
                     self.last_frame = None
+                    self.last_jpeg = None
                     self.video_stream_config = None
                     self._webrtc_fallback_started = False
                     while True:
