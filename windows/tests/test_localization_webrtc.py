@@ -163,3 +163,10 @@ def test_audio_only_disconnect_completes_without_a_video_worker() -> None:
     assert "video_worker = self.worker" in method_source
     assert "video_worker is None or not video_worker.is_alive()" in method_source
     assert 'self.messages.put(("stopped", self.t("video_stopped")))' in method_source
+
+
+
+def test_webrtc_status_only_marks_live_after_first_video_frame() -> None:
+    source = (WINDOWS / "pc_client.py").read_text(encoding="utf-8")
+    assert 'if "receiving direct lan video" in state_text.lower():' in source
+    assert 'if "connected" in state_text.lower():' not in source
