@@ -590,11 +590,11 @@ jobs:
           done
           if [[ "$CHANNEL" == "nightly" ]]; then
             NOTES="Automated preview build for commit ${GITHUB_SHA}. Includes Android APK (debug-signed only when no signing key is configured), Windows EXE, Linux DEB and portable archive, and macOS app ZIPs plus DMGs when runner disk capacity permits. macOS packages are not signed or notarized unless separately configured."
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --method PATCH \
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --method PATCH \
               -f name="WiCam Nightly" -f body="$NOTES" -F prerelease=true -F make_latest=false >/dev/null
           else
             NOTES="Official WiCam ${VERSION} release. Includes Android APK, Windows executable, Linux installer/archive, macOS app ZIPs and DMGs when available, build metadata, and SHA-256 checksums."
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --method PATCH \
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --method PATCH \
               -f name="WiCam ${VERSION}" -f body="$NOTES" -F prerelease=false -F make_latest=true >/dev/null
           fi
           echo "Published: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"
