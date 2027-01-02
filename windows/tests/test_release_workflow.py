@@ -82,6 +82,13 @@ def test_linux_package_declares_tk_and_x11_runtime_libraries() -> None:
     assert "libxcb1" in WORKFLOW
 
 
+def test_release_metadata_updates_release_by_numeric_id() -> None:
+    # GitHub's release-by-tag endpoint is for lookup (GET). Updates must use
+    # PATCH /releases/{release_id}, where RELEASE_ID was resolved above.
+    assert 'gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --method PATCH' in WORKFLOW
+    assert 'gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --method PATCH' not in WORKFLOW
+
+
 def test_release_metadata_promotes_stable_tag_and_keeps_nightly_prerelease() -> None:
     assert "-F prerelease=true -F make_latest=false" in WORKFLOW
     assert "-F prerelease=false -F make_latest=true" in WORKFLOW
