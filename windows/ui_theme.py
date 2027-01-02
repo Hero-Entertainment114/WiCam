@@ -30,7 +30,7 @@ def configure_ttk_theme(root: tk.Misc) -> ttk.Style:
     return style
 
 
-def rounded_surface_image(width: int, height: int, *, fill: str = CARD, border: str = FIELD, radius: int = 14, scale: int = 3) -> Image.Image:
+def rounded_surface_image(width: int, height: int, *, fill: str = CARD, border: str = FIELD, radius: int = 14, scale: int = 2) -> Image.Image:
     """Return an antialiased RGBA rounded panel background."""
     if width < 1 or height < 1:
         raise ValueError("Surface dimensions must be positive.")
@@ -61,6 +61,7 @@ class RoundedSurface(tk.Frame):
         self._border = border
         self._radius = radius
         self._surface_image: ImageTk.PhotoImage | None = None
+        self._surface_size: tuple[int, int] | None = None
         self._surface_canvas = tk.Canvas(self, bg=parent_background, bd=0, highlightthickness=0, relief='flat')
         self._surface_canvas.place(x=0, y=0, relwidth=1, relheight=1)
         self.bind("<Configure>", self._redraw_surface, add="+")
@@ -68,12 +69,15 @@ class RoundedSurface(tk.Frame):
     def _redraw_surface(self, event: tk.Event) -> None:
         width = max(1, int(event.width))
         height = max(1, int(event.height))
+        if self._surface_size == (width, height):
+            return
         try:
             image = rounded_surface_image(width, height, fill=self._fill, border=self._border, radius=self._radius)
             photo = ImageTk.PhotoImage(image, master=self)
             self._surface_canvas.delete("surface")
             self._surface_canvas.create_image(0, 0, anchor="nw", image=photo, tags="surface")
             self._surface_image = photo
+            self._surface_size = (width, height)
         except (tk.TclError, ValueError):
             return
 
