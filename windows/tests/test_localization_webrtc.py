@@ -138,7 +138,9 @@ def test_desktop_preview_snapshot_uses_latest_rgb_frame_for_all_transports() -> 
     method_source = ast.get_source_segment(source, method) or ""
     assert "self.last_frame" in method_source
     assert "save_snapshot_frame" in method_source
-    assert "self.last_jpeg" not in method_source
+    assert "jpeg = self.last_jpeg" in method_source
+    assert "Image.open(io.BytesIO(jpeg))" in method_source
+    assert "self.last_jpeg = None" in source
 
 
 def test_webrtc_failure_uses_mjpeg_fallback_and_platform_safe_status_handling() -> None:
