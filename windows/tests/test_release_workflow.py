@@ -33,10 +33,22 @@ def test_branch_nightly_is_separate_from_stable_release() -> None:
     assert 'gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber' not in WORKFLOW
 
 
+def test_release_metadata_assets_are_normalized_case_insensitively() -> None:
+    assert "version.txt" in WORKFLOW
+    assert "version-code.txt" in WORKFLOW
+    assert "p.name.casefold()" in WORKFLOW
+    assert "Release assets collide ignoring case" in WORKFLOW
+    assert "VERSION.txt" in WORKFLOW
+    assert "VERSION_CODE.txt" in WORKFLOW
+
+
 def test_release_asset_upsert_is_idempotent_and_digest_aware() -> None:
     assert "Duplicate local release asset name" in WORKFLOW
     assert 'gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq \' .id\'' not in WORKFLOW
     assert "Release asset unchanged; keeping: $asset_name" in WORKFLOW
+    assert "ascii_downcase" in WORKFLOW
+    assert 'existing_name == "$asset_name"' in WORKFLOW
+    assert "Release asset casing mismatch" in WORKFLOW
     assert 'gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"' in WORKFLOW
     assert 'sha256:$local_sha' in WORKFLOW
     assert 'sha256:$expected_sha' in WORKFLOW
