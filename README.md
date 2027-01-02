@@ -35,7 +35,7 @@ Nightly releases are marked **Pre-release**. When no Android signing key is conf
 
 - **Local Wi-Fi/LAN:** the recommended pairing path. QR pairing and discovery work without a public relay server.
 - **USB ADB:** an alternative for supported Android devices. WiCam first reserves its stable local port with `adb forward --no-rebind tcp:8765 tcp:8765`, then falls back to ADB `tcp:0` allocation if that port is already occupied. Authorize the computer on the phone when Android asks.
-- **Local WebRTC:** experimental LAN video transport. Enable it only for testing. If negotiation fails or no video frame arrives, the desktop automatically switches back to MJPEG. Video snapshots are saved from the latest preview frame in either transport mode.
+- **Local WebRTC:** experimental direct Wi-Fi/LAN video transport, not ADB USB. USB/ADB uses MJPEG because the ADB TCP tunnel does not carry WebRTC's UDP media path. If LAN negotiation fails or no video frame arrives, the desktop automatically switches back to MJPEG. Video snapshots are saved from the latest frame in either mode.
 - **Global Connect:** cross-network rendezvous/STUN/TURN is not part of this release. Do not expect QR pairing to make two devices on unrelated networks reachable by itself.
 
 ## Privacy and security
