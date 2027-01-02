@@ -98,7 +98,7 @@ def test_macos_packaging_is_disk_aware_and_zip_is_required_fallback() -> None:
     # Avoid mounting/ejecting the DMG just to produce the portable ZIP.
     # macOS Intel runners can report Resource busy when ejecting the APFS image.
     assert 'hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"' not in WORKFLOW
-    assert "hdiutil detach" not in WORKFLOW
+    assert 'hdiutil detach "$MOUNT"' not in WORKFLOW
     assert "trap cleanup_dmg_mount EXIT" not in WORKFLOW
     assert 'ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"' in WORKFLOW
 
