@@ -95,10 +95,12 @@ def test_macos_packaging_is_disk_aware_and_zip_is_required_fallback() -> None:
     assert "macOS app ZIPs plus DMGs when runner disk capacity permits" in WORKFLOW
     assert 'WiCam-*-macOS-arm64.zip' in WORKFLOW
     assert 'WiCam-*-macOS-x86_64.zip' in WORKFLOW
-    assert 'hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"' in WORKFLOW
-    assert 'trap cleanup_dmg_mount EXIT' in WORKFLOW
-    assert 'Could not mount the created DMG. Keeping the portable ZIP instead.' in WORKFLOW
-    assert 'ditto -c -k --sequesterRsrc --keepParent "$MOUNT/WiCam.app" "$ZIP"' in WORKFLOW
+    # Avoid mounting/ejecting the DMG just to produce the portable ZIP.
+    # macOS Intel runners can report Resource busy when ejecting the APFS image.
+    assert 'hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG"' not in WORKFLOW
+    assert "hdiutil detach" not in WORKFLOW
+    assert "trap cleanup_dmg_mount EXIT" not in WORKFLOW
+    assert 'ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"' in WORKFLOW
 
 
 def test_macos_dmg_is_created_before_zip_and_fallback_is_available() -> None:
