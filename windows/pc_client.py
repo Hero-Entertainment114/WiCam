@@ -1278,6 +1278,12 @@ class WiCamClient:
                 daemon=True,
                 name="WiCam-WebRTC-stop",
             ).start()
+        else:
+            # Audio-only sessions have no video worker to emit the usual
+            # "stopped" event. Complete their UI/session teardown explicitly.
+            video_worker = self.worker
+            if video_worker is None or not video_worker.is_alive():
+                self.messages.put(("stopped", self.t("video_stopped")))
         self._close_audio_response()
         self._release_stream_reader()
         self.connection_state_var.set(self.t("state_stopping"))
